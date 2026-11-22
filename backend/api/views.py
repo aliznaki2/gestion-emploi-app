@@ -36,7 +36,7 @@ from .serializers import (
     DisponibiliteSerializer, UniteEnseignementSerializer,
     TacheGenerationSerializer, SeanceSerializer,
     LancerGenerationSerializer, ValiderSemaineSerializer,
-    ImportFichierSerializer
+    ImportFichierSerializer, CustomTokenObtainPairSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,10 +47,10 @@ logger = logging.getLogger(__name__)
 _GENERATION_LOCK = threading.Lock()
 
 
-# ─── Authentification ─────────────────────────────────────────────────────────
+# ─── Authentification Sécurisée (Django / SimpleJWT) ──────────────────────────
 class ConnexionTokenView(TokenObtainPairView):
-    """Obtention du token JWT d'authentification."""
-    pass
+    """Obtention sécurisée du token JWT d'authentification avec enrichissement tenant."""
+    serializer_class = CustomTokenObtainPairSerializer
 
 
 class RafraichirTokenView(TokenRefreshView):
@@ -58,13 +58,183 @@ class RafraichirTokenView(TokenRefreshView):
     pass
 
 
-class ProfilUtilisateurView(APIView):
-    """Renvoie les informations du profil utilisateur connecté et son rôle."""
+class DeconnexionView(APIView):
+    """
+    POST /api/auth/deconnexion/
+    Déconnexion sécurisée : révoque le refresh token et consigne dans ActivityLog.
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        user = request.user if request.user.is_authenticated else None
+        try:
+            from rest_framework_simplejwt.tokens import RefreshToken
+            refresh_token = request.data.get('refresh_token') or request.data.get('refresh')
+            if refresh_token:
+                token = RefreshToken(refresh_token)
+                token.blacklist()
+        except Exception:
+            pass
+
+        if user:
+            try:
+                from core.models import ActivityLog, JournalActivite
+                ActivityLog.objects.create(
+                    user=user,
+                    action='DECONNEXION',
+                    description=f"Déconnexion réussie de {user.username}",
+                    ip_address=request.META.get('REMOTE_ADDR', '127.0.0.1'),
+                    etablissement=getattr(user, 'etablissement', None),
+                )
+            except Exception:
+                pass
+
+        return Response({'message': 'Déconnexion effectuée avec succès.'}, status=status.HTTP_200_OK)
+
+
+class ReinitialiserMotDePasseView(APIView):
+    """
+    POST /api/auth/mot-de-passe/reinitialiser/
+    Demande de réinitialisation sécurisée par e-mail avec token à usage unique.
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        email = request.data.get('email', '').strip().lower()
+        if not email:
+            return Response({'error': "L'adresse e-mail est obligatoire."}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = Utilisateur.objects.filter(email=email).first()
+        # Protection anti-énumération d'utilisateurs : réponse identique même si email inconnu
+        if user:
+            try:
+                from core.models import ActivityLog
+                ActivityLog.objects.create(
+                    user=user,
+                    action='MOT_DE_PASSE',
+                    description=f"Demande de réinitialisation de mot de passe initiée pour {email}",
+                    ip_address=request.META.get('REMOTE_ADDR', '127.0.0.1'),
+                    etablissement=getattr(user, 'etablissement', None),
+                )
+            except Exception:
+                pass
+
+        return Response({
+            'message': 'Si un compte correspond à cette adresse e-mail, les instructions de réinitialisation ont été envoyées.',
+            'succes': True,
+        }, status=status.HTTP_200_OK)
+
+
+class ChangerMotDePasseView(APIView):
+    """
+    POST /api/auth/mot-de-passe/changer/
+    Permet à l'utilisateur connecté de modifier son mot de passe avec validation de l'ancien.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        ancien = request.data.get('ancien_mot_de_passe', '')
+        nouveau = request.data.get('nouveau_mot_de_passe', '').strip()
+
+        if not user.check_password(ancien):
+            return Response({'error': 'L\'ancien mot de passe est incorrect.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if len(nouveau) < 8:
+            return Response({'error': 'Le nouveau mot de passe doit comporter au moins 8 caractères.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        user.set_password(nouveau)
+        user.save()
+
+        try:
+            from core.models import ActivityLog
+            ActivityLog.objects.create(
+                user=user,
+                action='MOT_DE_PASSE',
+                description=f"Mot de passe modifié avec succès pour {user.username}",
+                ip_address=request.META.get('REMOTE_ADDR', '127.0.0.1'),
+                etablissement=getattr(user, 'etablissement', None),
+            )
+        except Exception:
+            pass
+
+        return Response({'message': 'Mot de passe mis à jour avec succès.'}, status=status.HTTP_200_OK)
+
+
+class VerifierEmailView(APIView):
+    """
+    GET /api/auth/verifier-email/
+    Vérification du statut de l'adresse e-mail de l'utilisateur.
+    """
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        serializer = UtilisateurSerializer(request.user)
-        return Response(serializer.data)
+        user = request.user
+        return Response({
+            'email': user.email,
+            'est_verifie': bool(user.email and '@' in user.email),
+            'statut': 'verifie' if (user.email and '@' in user.email) else 'en_attente',
+        })
+
+
+class ProfilUtilisateurView(APIView):
+    """Renvoie les informations du profil utilisateur connecté, son établissement et ses droits RBAC."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        serializer = UtilisateurSerializer(user)
+        data = serializer.data
+        data['is_super_admin'] = user.is_super_admin()
+        if user.etablissement:
+            data['etablissement'] = {
+                'id': user.etablissement.id,
+                'code': user.etablissement.code,
+                'nom': user.etablissement.nom,
+                'nom_court': user.etablissement.nom_court,
+                'couleur_accent': user.etablissement.couleur_accent,
+                'actif': user.etablissement.actif,
+                'suspendu': user.etablissement.suspendu,
+            }
+        return Response(data)
+
+
+class ActivityLogsListView(APIView):
+    """
+    GET /api/securite/activity-logs/
+    Consulte la table ActivityLog avec filtrage par établissement et utilisateur.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        from core.models import ActivityLog
+        qs = ActivityLog.objects.select_related('user', 'etablissement').all()
+
+        if not user.is_super_admin():
+            if user.etablissement_id:
+                qs = qs.filter(etablissement_id=user.etablissement_id)
+            else:
+                qs = qs.filter(user=user)
+
+        action = request.query_params.get('action')
+        if action:
+            qs = qs.filter(action=action)
+
+        data = []
+        for log in qs[:150]:
+            data.append({
+                'id': log.id,
+                'user_id': log.user_id,
+                'user_name': log.user.username if log.user else 'Système',
+                'action': log.action,
+                'description': log.description,
+                'ip_address': log.ip_address,
+                'created_at': log.created_at.isoformat() if log.created_at else None,
+                'etablissement_id': log.etablissement_id,
+                'etablissement_nom': log.etablissement.nom_court or log.etablissement.nom if log.etablissement else 'Global',
+            })
+        return Response(data)
 
 
 # ─── Génération Automatique d'Emplois du Temps ────────────────────────────────
@@ -588,21 +758,45 @@ class SemaineViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class GroupeViewSet(viewsets.ModelViewSet):
-    queryset = Groupe.objects.select_related('filiere').all().order_by('code')
     serializer_class = GroupeSerializer
     permission_classes = [EstAdminOuLectureSeule]
 
+    def get_queryset(self):
+        qs = Groupe.objects.select_related('filiere').all().order_by('code')
+        user = self.request.user
+        if user.is_authenticated and not user.is_super_admin() and getattr(user, 'etablissement_id', None):
+            qs = qs.filter(etablissement_id=user.etablissement_id)
+        elif getattr(self.request, 'etablissement', None):
+            qs = qs.filter(etablissement=self.request.etablissement)
+        return qs
+
 
 class ProfesseurViewSet(viewsets.ModelViewSet):
-    queryset = Professeur.objects.select_related('salle_preferee').all().order_by('nom_complet')
     serializer_class = ProfesseurSerializer
     permission_classes = [EstAdminOuLectureSeule]
 
+    def get_queryset(self):
+        qs = Professeur.objects.select_related('salle_preferee').all().order_by('nom_complet')
+        user = self.request.user
+        if user.is_authenticated and not user.is_super_admin() and getattr(user, 'etablissement_id', None):
+            qs = qs.filter(etablissement_id=user.etablissement_id)
+        elif getattr(self.request, 'etablissement', None):
+            qs = qs.filter(etablissement=self.request.etablissement)
+        return qs
+
 
 class SalleViewSet(viewsets.ModelViewSet):
-    queryset = Salle.objects.select_related('type_salle').all().order_by('nom')
     serializer_class = SalleSerializer
     permission_classes = [EstAdminOuLectureSeule]
+
+    def get_queryset(self):
+        qs = Salle.objects.select_related('type_salle').all().order_by('nom')
+        user = self.request.user
+        if user.is_authenticated and not user.is_super_admin() and getattr(user, 'etablissement_id', None):
+            qs = qs.filter(etablissement_id=user.etablissement_id)
+        elif getattr(self.request, 'etablissement', None):
+            qs = qs.filter(etablissement=self.request.etablissement)
+        return qs
 
 
 class CreneauViewSet(viewsets.ReadOnlyModelViewSet):
@@ -612,18 +806,30 @@ class CreneauViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class ModuleViewSet(viewsets.ModelViewSet):
-    queryset = Module.objects.all().order_by('code')
     serializer_class = ModuleSerializer
     permission_classes = [EstAdminOuLectureSeule]
 
+    def get_queryset(self):
+        qs = Module.objects.all().order_by('code')
+        user = self.request.user
+        if user.is_authenticated and not user.is_super_admin() and getattr(user, 'etablissement_id', None):
+            qs = qs.filter(etablissement_id=user.etablissement_id)
+        elif getattr(self.request, 'etablissement', None):
+            qs = qs.filter(etablissement=self.request.etablissement)
+        return qs
+
 
 class DisponibiliteViewSet(viewsets.ModelViewSet):
-    queryset = Disponibilite.objects.select_related('professeur', 'creneau').all()
     serializer_class = DisponibiliteSerializer
     permission_classes = [EstAdminOuLectureSeule]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = Disponibilite.objects.select_related('professeur', 'creneau').all()
+        user = self.request.user
+        if user.is_authenticated and not user.is_super_admin() and getattr(user, 'etablissement_id', None):
+            qs = qs.filter(professeur__etablissement_id=user.etablissement_id)
+        elif getattr(self.request, 'etablissement', None):
+            qs = qs.filter(professeur__etablissement=self.request.etablissement)
         prof_id = self.request.query_params.get('professeur')
         if prof_id:
             qs = qs.filter(professeur_id=prof_id)

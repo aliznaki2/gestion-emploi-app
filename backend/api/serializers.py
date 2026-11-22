@@ -2,6 +2,8 @@
 Sérialiseurs Django REST Framework pour l'application OFPPT.
 """
 from rest_framework import serializers
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+from django.contrib.auth import authenticate
 from core.models import (
     Utilisateur, Secteur, Filiere, Groupe, TypeSalle, Salle,
     Module, AnneeScolaire, Semestre, Semaine, Professeur,
@@ -297,4 +299,109 @@ class ValiderSemaineSerializer(serializers.Serializer):
 class ImportFichierSerializer(serializers.Serializer):
     fichier = serializers.FileField(required=True)
     annee_scolaire_id = serializers.IntegerField(required=False)
+
+
+# ─── Authentification Sécurisée Multi-Tenant ──────────────────────────────────
+class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    """
+    Sérialiseur JWT enrichi avec validation de tenant et audit de sécurité.
+    Supporte l'authentification par email ou nom d'utilisateur.
+    """
+    username_field = 'username'
+
+    def validate(self, attrs):
+        identifiant = attrs.get('username', '').strip()
+        password = attrs.get('password', '')
+
+        user = authenticate(username=identifiant, password=password)
+        if not user:
+            from core.models import Utilisateur
+            user_by_email = Utilisateur.objects.filter(email=identifiant).first()
+            if user_by_email:
+                user = authenticate(username=user_by_email.username, password=password)
+
+        if not user:
+            try:
+                from core.models import HistoriqueConnexion
+                HistoriqueConnexion.objects.create(
+                    identifiant=identifiant,
+                    succes=False,
+                    est_suspect=False,
+                    motif_suspect="Mot de passe ou identifiant invalide",
+                )
+            except Exception:
+                pass
+            raise serializers.ValidationError({"detail": "Identifiant ou mot de passe incorrect."})
+
+        if not user.is_active:
+            raise serializers.ValidationError({"detail": "Ce compte utilisateur a été désactivé."})
+
+        if user.etablissement and user.etablissement.suspendu and not user.is_super_admin():
+            raise serializers.ValidationError({
+                "detail": f"L'accès pour l'établissement {user.etablissement.nom} est temporairement suspendu."
+            })
+
+        data = super().validate({'username': user.username, 'password': password})
+
+        etab_data = None
+        if user.etablissement:
+            etab = user.etablissement
+            etab_data = {
+                'id': etab.id,
+                'code': etab.code,
+                'nom': etab.nom,
+                'nom_court': etab.nom_court,
+                'couleur_accent': etab.couleur_accent,
+                'actif': etab.actif,
+                'suspendu': etab.suspendu,
+            }
+
+        data['user'] = {
+            'id': user.id,
+            'username': user.username,
+            'email': user.email,
+            'first_name': user.first_name,
+            'last_name': user.last_name,
+            'nom_complet': f"{user.first_name} {user.last_name}".strip() or user.username,
+            'role': user.role,
+            'is_super_admin': user.is_super_admin(),
+            'professeur_id': getattr(user, 'professeur', None).id if getattr(user, 'professeur', None) else None,
+        }
+        data['etablissement'] = etab_data
+
+        try:
+            from core.models import HistoriqueConnexion, ActivityLog, JournalActivite
+            HistoriqueConnexion.objects.create(
+                identifiant=user.username,
+                succes=True,
+                utilisateur=user,
+                etablissement=user.etablissement,
+            )
+            ActivityLog.objects.create(
+                user=user,
+                action='CONNEXION',
+                description=f"Connexion réussie de l'utilisateur {user.username} ({user.get_role_display()})",
+                etablissement=user.etablissement,
+            )
+            JournalActivite.objects.create(
+                action='CONNEXION',
+                entite='Authentification',
+                description=f"Connexion réussie de l'utilisateur {user.username} ({user.get_role_display()})",
+                utilisateur=user,
+                etablissement=user.etablissement,
+            )
+        except Exception:
+            pass
+
+        return data
+
+    @classmethod
+    def get_token(cls, user):
+        token = super().get_token(user)
+        token['role'] = user.role
+        token['is_super_admin'] = user.is_super_admin()
+        token['etablissement_id'] = user.etablissement_id
+        token['etablissement_code'] = user.etablissement.code if user.etablissement else None
+        return token
+
 

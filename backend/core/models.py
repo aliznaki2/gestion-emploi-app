@@ -3,6 +3,7 @@ Modèles du Domaine Métier OFPPT (MCD / MLD).
 Génération automatique d'emplois du temps sous contraintes.
 """
 from django.db import models
+from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
@@ -1029,40 +1030,212 @@ class SeanceProfesseur(models.Model):
         return f"P:{self.professeur.nom_complet} - S{self.semaine.numero} - {self.creneau}"
 
 
+# ─── 14. Sécurité, Journalisation & Support (SaaS Multi-Tenant) ───────────────
+class AnnonceGlobale(models.Model):
+    """Annonce ou alerte globale diffusée sur les tableaux de bord."""
+    TYPE_INFO = 'info'
+    TYPE_MAINTENANCE = 'maintenance'
+    TYPE_MISE_A_JOUR = 'mise_a_jour'
+    TYPE_URGENTE = 'urgente'
 
-# ─── 13. Demande d'Abonnement (SaaS Multi-Tenant) ─────────────────────────────
-class DemandeAbonnement(models.Model):
-    """Demande d'adhésion / abonnement soumise depuis la page d'accueil."""
-    STATUT_EN_ATTENTE = 'en_attente'
-    STATUT_APPROUVEE = 'approuvee'
-    STATUT_REFUSEE = 'refusee'
-
-    STATUT_CHOICES = [
-        (STATUT_EN_ATTENTE, 'En attente'),
-        (STATUT_APPROUVEE, 'Approuvée'),
-        (STATUT_REFUSEE, 'Refusée'),
+    TYPE_CHOICES = [
+        (TYPE_INFO, 'Information'),
+        (TYPE_MAINTENANCE, 'Maintenance programmée'),
+        (TYPE_MISE_A_JOUR, 'Mise à jour disponible'),
+        (TYPE_URGENTE, 'Alerte importante'),
     ]
 
-    nom_etablissement = models.CharField(max_length=150, verbose_name=_("Nom de l'établissement"))
-    ville = models.CharField(max_length=100, verbose_name=_("Ville"))
-    nom_contact = models.CharField(max_length=120, verbose_name=_("Nom du responsable / contact"))
-    role_contact = models.CharField(max_length=100, blank=True, default='', verbose_name=_("Fonction / Rôle"))
-    email = models.EmailField(verbose_name=_("Email"))
-    telephone = models.CharField(max_length=30, blank=True, default='', verbose_name=_("Téléphone"))
-    message = models.TextField(blank=True, default='', verbose_name=_("Message / Besoins spécifiques"))
-    statut = models.CharField(max_length=20, choices=STATUT_CHOICES, default=STATUT_EN_ATTENTE, verbose_name=_("Statut"))
-    date_demande = models.DateTimeField(auto_now_add=True, verbose_name=_("Date de la demande"))
-    date_traitement = models.DateTimeField(null=True, blank=True, verbose_name=_("Date de traitement"))
-    notes_admin = models.TextField(blank=True, default='', verbose_name=_("Notes internes super admin"))
-    etablissement_cree = models.ForeignKey(
-        Etablissement, on_delete=models.SET_NULL, null=True, blank=True,
-        related_name='demandes_abonnement', verbose_name=_("Établissement créé")
+    titre = models.CharField(max_length=200, verbose_name=_("Titre de l'annonce"))
+    contenu = models.TextField(verbose_name=_("Contenu du message"))
+    type_annonce = models.CharField(
+        max_length=20, choices=TYPE_CHOICES, default=TYPE_INFO, verbose_name=_("Type d'annonce")
+    )
+    active = models.BooleanField(default=True, verbose_name=_("Diffuser l'annonce"))
+    date_debut = models.DateTimeField(auto_now_add=True, verbose_name=_("Date de publication"))
+    date_expiration = models.DateTimeField(null=True, blank=True, verbose_name=_("Date d'expiration"))
+    auteur = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name=_("Auteur")
     )
 
     class Meta:
-        verbose_name = _("Demande d'abonnement")
-        verbose_name_plural = _("Demandes d'abonnement")
-        ordering = ['-date_demande']
+        verbose_name = _("Annonce globale")
+        verbose_name_plural = _("Annonces globales")
+        ordering = ['-date_debut']
 
     def __str__(self):
-        return f"{self.nom_etablissement} ({self.ville}) - {self.get_statut_display()}"
+        return f"[{self.get_type_annonce_display()}] {self.titre}"
+
+
+class HistoriqueConnexion(models.Model):
+    """Historique et audit des tentatives de connexion avec détection d'intrusions."""
+    identifiant = models.CharField(max_length=150, verbose_name=_("Identifiant tenté"))
+    adresse_ip = models.CharField(max_length=45, default='127.0.0.1', verbose_name=_("Adresse IP"))
+    user_agent = models.TextField(blank=True, default='', verbose_name=_("Navigateur / Appareil"))
+    succes = models.BooleanField(default=True, verbose_name=_("Connexion réussie"))
+    est_suspect = models.BooleanField(default=False, verbose_name=_("Tentative suspecte"))
+    motif_suspect = models.CharField(max_length=200, blank=True, default='', verbose_name=_("Motif suspicion"))
+    date_connexion = models.DateTimeField(auto_now_add=True, verbose_name=_("Date de tentative"))
+    etablissement = models.ForeignKey(
+        Etablissement, on_delete=models.SET_NULL, null=True, blank=True, related_name='connexions'
+    )
+    utilisateur = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='connexions'
+    )
+
+    class Meta:
+        verbose_name = _("Historique de connexion")
+        verbose_name_plural = _("Historique des connexions")
+        ordering = ['-date_connexion']
+
+    def __str__(self):
+        statut = "Succès" if self.succes else "Échec"
+        return f"{self.identifiant} - {statut} ({self.date_connexion.strftime('%Y-%m-%d %H:%M')})"
+
+
+class JournalActivite(models.Model):
+    """Piste d'audit (Audit Trail) traçant toutes les opérations sensibles."""
+    ACTION_CHOICES = [
+        ('CONNEXION', 'Connexion'),
+        ('DECONNEXION', 'Déconnexion'),
+        ('CREATION', 'Création'),
+        ('MODIFICATION', 'Modification'),
+        ('SUPPRESSION', 'Suppression'),
+        ('GENERATION', 'Génération Emploi du Temps'),
+        ('VALIDATION', 'Validation Emploi'),
+        ('MOT_DE_PASSE', 'Changement Mot de Passe'),
+    ]
+
+    action = models.CharField(max_length=30, choices=ACTION_CHOICES, verbose_name=_("Action"))
+    entite = models.CharField(max_length=50, blank=True, default='', verbose_name=_("Entité concernée"))
+    description = models.TextField(verbose_name=_("Description de l'activité"))
+    adresse_ip = models.CharField(max_length=45, blank=True, default='127.0.0.1', verbose_name=_("Adresse IP"))
+    date_action = models.DateTimeField(auto_now_add=True, verbose_name=_("Horodatage"))
+    etablissement = models.ForeignKey(
+        Etablissement, on_delete=models.SET_NULL, null=True, blank=True, related_name='activites'
+    )
+    utilisateur = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='activites'
+    )
+
+    class Meta:
+        verbose_name = _("Journal d'activité")
+        verbose_name_plural = _("Journaux d'activités")
+        ordering = ['-date_action']
+
+    def __str__(self):
+        return f"[{self.action}] {self.entite} par {self.utilisateur or 'Système'}"
+
+
+class ActivityLog(models.Model):
+    """
+    Journal d'audit système (Audit Logs) conforme au cahier des charges de sécurité :
+    user, action, description, ip_address, created_at, etablissement
+    Exemple : ajout d'un professeur, suppression d'un groupe, modification d'un emploi du temps.
+    """
+    ACTION_CHOICES = [
+        ('CONNEXION', 'Connexion'),
+        ('DECONNEXION', 'Déconnexion'),
+        ('CREATION', 'Création'),
+        ('MODIFICATION', 'Modification'),
+        ('SUPPRESSION', 'Suppression'),
+        ('GENERATION', 'Génération Emploi du Temps'),
+        ('VALIDATION', 'Validation Emploi'),
+        ('MOT_DE_PASSE', 'Changement Mot de Passe'),
+    ]
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='activity_logs', verbose_name=_("Utilisateur")
+    )
+    action = models.CharField(max_length=30, choices=ACTION_CHOICES, verbose_name=_("Action"))
+    description = models.TextField(verbose_name=_("Description de l'opération"))
+    ip_address = models.CharField(max_length=45, default='127.0.0.1', verbose_name=_("Adresse IP"))
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name=_("Date et heure"))
+    etablissement = models.ForeignKey(
+        Etablissement, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='activity_logs', verbose_name=_("Établissement")
+    )
+    entite = models.CharField(max_length=50, blank=True, default='', verbose_name=_("Entité concernée"))
+
+    class Meta:
+        verbose_name = _("Journal d'Audit (ActivityLog)")
+        verbose_name_plural = _("Journaux d'Audit (ActivityLogs)")
+        ordering = ['-created_at']
+
+    def __str__(self):
+        user_name = self.user.username if self.user else "Système"
+        return f"[{self.created_at.strftime('%Y-%m-%d %H:%M')}] {user_name} - {self.action} : {self.description[:40]}"
+
+
+class TicketSupport(models.Model):
+    """Demande d'assistance / réclamation émise par un établissement."""
+    TYPE_DEMANDE_CHOICES = [
+        ('technique', 'Problème technique / Bug'),
+        ('reclamation', 'Réclamation'),
+        ('pedagogique', 'Question pédagogique / Contraintes'),
+        ('autre', 'Autre demande'),
+    ]
+    PRIORITE_CHOICES = [
+        ('basse', 'Basse'),
+        ('normale', 'Normale'),
+        ('haute', 'Haute'),
+        ('urgente', 'Urgente'),
+    ]
+    STATUT_CHOICES = [
+        ('ouvert', 'Ouvert'),
+        ('en_cours', 'En cours de traitement'),
+        ('resolu', 'Résolu'),
+        ('ferme', 'Fermé'),
+    ]
+
+    sujet = models.CharField(max_length=200, verbose_name=_("Sujet de la demande"))
+    type_demande = models.CharField(
+        max_length=20, choices=TYPE_DEMANDE_CHOICES, default='technique', verbose_name=_("Type de demande")
+    )
+    priorite = models.CharField(
+        max_length=20, choices=PRIORITE_CHOICES, default='normale', verbose_name=_("Priorité")
+    )
+    statut = models.CharField(
+        max_length=20, choices=STATUT_CHOICES, default='ouvert', verbose_name=_("Statut")
+    )
+    description = models.TextField(verbose_name=_("Description détaillée"))
+    date_creation = models.DateTimeField(auto_now_add=True, verbose_name=_("Date de création"))
+    date_mise_a_jour = models.DateTimeField(auto_now=True, verbose_name=_("Dernière mise à jour"))
+    auteur = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='tickets_crees', verbose_name=_("Auteur")
+    )
+    etablissement = models.ForeignKey(
+        Etablissement, on_delete=models.CASCADE, related_name='tickets_support', verbose_name=_("Établissement")
+    )
+
+    class Meta:
+        verbose_name = _("Ticket de support")
+        verbose_name_plural = _("Tickets de support")
+        ordering = ['-date_creation']
+
+    def __str__(self):
+        return f"[{self.get_priorite_display()}] {self.sujet} ({self.etablissement.nom_court or self.etablissement.code})"
+
+
+class MessageTicketSupport(models.Model):
+    """Fil de discussion bilatérale pour un ticket de support."""
+    ticket = models.ForeignKey(
+        TicketSupport, on_delete=models.CASCADE, related_name='messages', verbose_name=_("Ticket")
+    )
+    auteur = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name=_("Auteur")
+    )
+    est_super_admin = models.BooleanField(default=False, verbose_name=_("Réponse du Super Admin"))
+    contenu = models.TextField(verbose_name=_("Message"))
+    date_envoi = models.DateTimeField(auto_now_add=True, verbose_name=_("Date d'envoi"))
+
+    class Meta:
+        verbose_name = _("Message de support")
+        verbose_name_plural = _("Messages de support")
+        ordering = ['date_envoi']
+
+    def __str__(self):
+        auteur_str = "Super Admin" if self.est_super_admin else (self.auteur.get_full_name() if self.auteur else "Utilisateur")
+        return f"Msg #{self.id} de {auteur_str} sur Ticket #{self.ticket_id}"
+

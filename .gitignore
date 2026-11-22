@@ -42,3 +42,8 @@ venv/
 env/
 *.sqlite3
 db.sqlite3
+
+# Rapports et documents de sprint (exclus du repository)
+rapport_*.html
+sprint_*.html
+securite_*.html

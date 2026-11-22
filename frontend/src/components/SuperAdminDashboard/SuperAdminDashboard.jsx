@@ -76,6 +76,34 @@ export default function SuperAdminDashboard({ onLogout }) {
   const [rejectingDemande, setRejectingDemande] = useState(null)
   const [rejectReason, setRejectReason] = useState('')
 
+  // ─── Module Sécurité & Audit ───
+  const [secSubTab, setSecSubTab] = useState('activites') // 'activites' | 'connexions' | 'suspects' | 'logs'
+  const [activites, setActivites] = useState([])
+  const [connexions, setConnexions] = useState([])
+  const [suspects, setSuspects] = useState([])
+  const [logs, setLogs] = useState([])
+  const [logFilter, setLogFilter] = useState('ALL') // 'ALL' | 'INFO' | 'WARNING' | 'ERROR'
+  const [secSearch, setSecSearch] = useState('')
+  const [secActionFilter, setSecActionFilter] = useState('')
+  const [connFilter, setConnFilter] = useState('tous') // 'tous' | 'succes' | 'echec' | 'suspect'
+
+  // ─── Module Support & Communication ───
+  const [supSubTab, setSupSubTab] = useState('tickets') // 'tickets' | 'annonces'
+  const [tickets, setTickets] = useState([])
+  const [ticketFilter, setTicketFilter] = useState('tous') // 'tous' | 'ouvert' | 'en_cours' | 'resolu' | 'ferme'
+  const [activeTicket, setActiveTicket] = useState(null)
+  const [ticketReplyText, setTicketReplyText] = useState('')
+  const [annonces, setAnnonces] = useState([])
+  const [showAnnonceModal, setShowAnnonceModal] = useState(false)
+  const [editingAnnonceId, setEditingAnnonceId] = useState(null)
+  const [annonceFormData, setAnnonceFormData] = useState({
+    titre: '',
+    contenu: '',
+    type_annonce: 'info',
+    active: true,
+    date_expiration: '',
+  })
+
   const addToast = useCallback((message, type = 'success') => {
     const id = Date.now()
     setToasts(t => [...t, { id, message, type }])
@@ -85,15 +113,27 @@ export default function SuperAdminDashboard({ onLogout }) {
   const loadData = useCallback(async () => {
     setLoading(true)
     try {
-      const [etabs, stats, demData] = await Promise.all([
+      const [etabs, stats, demData, acts, conns, susps, logsList, tcks, anns] = await Promise.all([
         apiFetch(`${API}/etablissements`),
         apiFetch(`${API}/stats-globales`),
         apiFetch(`${API}/demandes`).catch(() => ({ demandes: [], counts: { total: 0, en_attente: 0, approuvee: 0, refusee: 0 } })),
+        apiFetch(`${API}/securite/activites`).catch(() => []),
+        apiFetch(`${API}/securite/connexions`).catch(() => []),
+        apiFetch(`${API}/securite/suspects`).catch(() => []),
+        apiFetch(`${API}/securite/logs`).catch(() => []),
+        apiFetch(`${API}/support/tickets`).catch(() => []),
+        apiFetch(`${API}/support/annonces`).catch(() => []),
       ])
       setEtablissements(etabs)
       setStatsGlobales(stats)
       setDemandes(demData.demandes || [])
       setDemandesCounts(demData.counts || { total: 0, en_attente: 0, approuvee: 0, refusee: 0 })
+      setActivites(acts || [])
+      setConnexions(conns || [])
+      setSuspects(susps || [])
+      setLogs(logsList || [])
+      setTickets(tcks || [])
+      setAnnonces(anns || [])
     } catch (e) {
       addToast('Impossible de joindre le serveur backend.', 'error')
     }
@@ -101,6 +141,158 @@ export default function SuperAdminDashboard({ onLogout }) {
   }, [addToast])
 
   useEffect(() => { loadData() }, [loadData])
+
+  // ─── Actions Sécurité ─────────────────────────────────────────────
+  const refreshLogs = async (lvl) => {
+    const targetLvl = lvl || logFilter
+    try {
+      const url = targetLvl && targetLvl !== 'ALL' ? `${API}/securite/logs?niveau=${targetLvl}` : `${API}/securite/logs`
+      const data = await apiFetch(url)
+      setLogs(data)
+    } catch {
+      addToast('Erreur lors du rafraîchissement des logs.', 'error')
+    }
+  }
+
+  // ─── Actions Support & Tickets ────────────────────────────────────
+  const openTicketThread = async (ticket) => {
+    try {
+      const data = await apiFetch(`${API}/support/tickets/${ticket.id}`)
+      setActiveTicket(data)
+      setTicketReplyText('')
+    } catch (e) {
+      addToast('Impossible de charger la conversation.', 'error')
+    }
+  }
+
+  const handleSendTicketReply = async () => {
+    if (!ticketReplyText.trim() || !activeTicket) return
+    try {
+      const res = await apiFetch(`${API}/support/tickets/${activeTicket.id}/repondre`, {
+        method: 'POST',
+        body: JSON.stringify({ contenu: ticketReplyText.trim() }),
+      })
+      addToast('Réponse envoyée avec succès.')
+      setActiveTicket(prev => ({
+        ...prev,
+        statut: res.ticket?.statut || prev.statut,
+        messages: [...(prev.messages || []), res.message],
+      }))
+      setTicketReplyText('')
+      const updatedTickets = await apiFetch(`${API}/support/tickets`)
+      setTickets(updatedTickets)
+    } catch (e) {
+      addToast(e.message || 'Erreur lors de l\'envoi.', 'error')
+    }
+  }
+
+  const handleUpdateTicketStatus = async (ticketId, newStatus) => {
+    try {
+      await apiFetch(`${API}/support/tickets/${ticketId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ statut: newStatus }),
+      })
+      addToast(`Statut du ticket mis à jour : ${newStatus}`)
+      if (activeTicket && activeTicket.id === ticketId) {
+        setActiveTicket(prev => ({ ...prev, statut: newStatus }))
+      }
+      const updatedTickets = await apiFetch(`${API}/support/tickets`)
+      setTickets(updatedTickets)
+      const stats = await apiFetch(`${API}/stats-globales`)
+      setStatsGlobales(stats)
+    } catch (e) {
+      addToast(e.message || 'Erreur mise à jour statut.', 'error')
+    }
+  }
+
+  const handleDeleteTicket = async (ticketId) => {
+    if (!window.confirm('Voulez-vous supprimer définitivement ce ticket de support ?')) return
+    try {
+      await apiFetch(`${API}/support/tickets/${ticketId}`, { method: 'DELETE' })
+      addToast('Ticket supprimé.')
+      if (activeTicket && activeTicket.id === ticketId) setActiveTicket(null)
+      setTickets(prev => prev.filter(t => t.id !== ticketId))
+    } catch (e) {
+      addToast(e.message || 'Erreur suppression ticket.', 'error')
+    }
+  }
+
+  // ─── Actions Annonces Globales ────────────────────────────────────
+  const openNewAnnonceModal = () => {
+    setEditingAnnonceId(null)
+    setAnnonceFormData({
+      titre: '',
+      contenu: '',
+      type_annonce: 'info',
+      active: true,
+      date_expiration: '',
+    })
+    setShowAnnonceModal(true)
+  }
+
+  const openEditAnnonceModal = (ann) => {
+    setEditingAnnonceId(ann.id)
+    setAnnonceFormData({
+      titre: ann.titre,
+      contenu: ann.contenu,
+      type_annonce: ann.type_annonce,
+      active: ann.active,
+      date_expiration: ann.date_expiration ? ann.date_expiration.slice(0, 16) : '',
+    })
+    setShowAnnonceModal(true)
+  }
+
+  const handleSaveAnnonce = async () => {
+    if (!annonceFormData.titre.trim() || !annonceFormData.contenu.trim()) {
+      addToast('Le titre et le contenu sont obligatoires.', 'error')
+      return
+    }
+    try {
+      if (editingAnnonceId) {
+        await apiFetch(`${API}/support/annonces/${editingAnnonceId}`, {
+          method: 'PUT',
+          body: JSON.stringify(annonceFormData),
+        })
+        addToast('Annonce globale modifiée.')
+      } else {
+        await apiFetch(`${API}/support/annonces`, {
+          method: 'POST',
+          body: JSON.stringify(annonceFormData),
+        })
+        addToast('Nouvelle annonce diffusée avec succès.')
+      }
+      setShowAnnonceModal(false)
+      const list = await apiFetch(`${API}/support/annonces`)
+      setAnnonces(list)
+    } catch (e) {
+      addToast(e.message || 'Erreur enregistrement annonce.', 'error')
+    }
+  }
+
+  const handleToggleAnnonce = async (ann) => {
+    try {
+      await apiFetch(`${API}/support/annonces/${ann.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ active: !ann.active }),
+      })
+      addToast(`Annonce ${!ann.active ? 'activée' : 'désactivée'}.`)
+      const list = await apiFetch(`${API}/support/annonces`)
+      setAnnonces(list)
+    } catch (e) {
+      addToast(e.message || 'Erreur bascule annonce.', 'error')
+    }
+  }
+
+  const handleDeleteAnnonce = async (annId) => {
+    if (!window.confirm('Voulez-vous supprimer cette annonce globale ?')) return
+    try {
+      await apiFetch(`${API}/support/annonces/${annId}`, { method: 'DELETE' })
+      addToast('Annonce supprimée.')
+      setAnnonces(prev => prev.filter(a => a.id !== annId))
+    } catch (e) {
+      addToast(e.message || 'Erreur suppression.', 'error')
+    }
+  }
 
   // ─── CRUD Établissements ─────────────────────────────────────────────
   const openCreate = () => {
@@ -464,6 +656,42 @@ export default function SuperAdminDashboard({ onLogout }) {
             </span>
             <span>Statistiques Globales</span>
           </button>
+
+          <span className="sa-nav-section" style={{ marginTop: '12px' }}>Sécurité & Support</span>
+
+          <button
+            className={`sa-nav-item ${activeNav === 'securite' ? 'active' : ''}`}
+            onClick={() => setActiveNav('securite')}
+          >
+            <span className="sa-nav-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              </svg>
+            </span>
+            <span>Sécurité & Audit</span>
+            {statsGlobales?.nb_tentatives_suspectes > 0 && (
+              <span className="sa-nav-badge" style={{ background: '#ef4444', color: '#fff' }} title="Tentatives suspectes détectées">
+                {statsGlobales.nb_tentatives_suspectes}
+              </span>
+            )}
+          </button>
+
+          <button
+            className={`sa-nav-item ${activeNav === 'support' ? 'active' : ''}`}
+            onClick={() => setActiveNav('support')}
+          >
+            <span className="sa-nav-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+              </svg>
+            </span>
+            <span>Support & Assistance</span>
+            {statsGlobales?.nb_tickets_ouverts > 0 && (
+              <span className="sa-nav-badge" style={{ background: '#3b82f6', color: '#fff' }} title="Tickets en attente">
+                {statsGlobales.nb_tickets_ouverts}
+              </span>
+            )}
+          </button>
         </nav>
 
         <div className="sa-sidebar-footer">
@@ -486,6 +714,8 @@ export default function SuperAdminDashboard({ onLogout }) {
               {activeNav === 'etablissements' && 'Gestion des Établissements'}
               {activeNav === 'demandes' && 'Demandes d\'adhésion au réseau'}
               {activeNav === 'stats' && 'Statistiques Globales du Réseau'}
+              {activeNav === 'securite' && 'Sécurité, Audit Trail & Supervision Système'}
+              {activeNav === 'support' && 'Support Technique, Réclamations & Annonces'}
             </h1>
             <p className="sa-topbar-sub">Console de supervision et gestion multi-tenant</p>
           </div>

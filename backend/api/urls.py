@@ -6,6 +6,8 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     ConnexionTokenView, RafraichirTokenView, ProfilUtilisateurView,
+    DeconnexionView, ReinitialiserMotDePasseView, ChangerMotDePasseView,
+    VerifierEmailView, ActivityLogsListView,
     GenerationViewSet, CalculerPassagesView, SeanceViewSet, ValiderSemaineView,
     ImportAvancementView, SemaineViewSet, GroupeViewSet,
     ProfesseurViewSet, SalleViewSet, CreneauViewSet,
@@ -90,10 +92,15 @@ urlpatterns = [
     path('vider-semaine/<int:semaine_id>', vider_semaine_compat, name='compat_vider'),
     path('vider-semaine/<int:semaine_id>/', vider_semaine_compat),
 
-    # ─── Authentification JWT & Profil ───────────────────────────────────────
+    # ─── Authentification JWT, Sécurité & Profil ─────────────────────────────
     path('auth/connexion/', ConnexionTokenView.as_view(), name='token_obtain_pair'),
     path('auth/rafraichir/', RafraichirTokenView.as_view(), name='token_refresh'),
+    path('auth/deconnexion/', DeconnexionView.as_view(), name='auth_deconnexion'),
     path('auth/profil/', ProfilUtilisateurView.as_view(), name='profil_utilisateur'),
+    path('auth/mot-de-passe/reinitialiser/', ReinitialiserMotDePasseView.as_view(), name='auth_reinitialiser_mdp'),
+    path('auth/mot-de-passe/changer/', ChangerMotDePasseView.as_view(), name='auth_changer_mdp'),
+    path('auth/verifier-email/', VerifierEmailView.as_view(), name='auth_verifier_email'),
+    path('securite/activity-logs/', ActivityLogsListView.as_view(), name='activity_logs_list'),
 
     # ─── Génération Automatique DRF ──────────────────────────────────────────
     path('generation/', GenerationViewSet.as_view({'get': 'list', 'post': 'create'}), name='generation_list_create'),
