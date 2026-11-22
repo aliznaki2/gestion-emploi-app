@@ -1876,6 +1876,58 @@ def vider_semaine_compat(request, semaine_id):
     })
 
 
+@csrf_exempt
+def vider_annee_compat(request, annee_id=None):
+    """
+    POST /api/vider-annee ou POST /api/vider-annee/<annee_id>
+    Vide l'emploi du temps complet de l'année scolaire (toutes les semaines).
+    Respecte l'isolation multi-tenant et consigne l'action dans ActivityLog.
+    """
+    if request.method != 'POST':
+        return _error('Méthode non autorisée. Utilisez POST.', 405)
+
+    qs = Seance.objects.filter(verrouillee=False)
+
+    annee = None
+    if annee_id:
+        annee = AnneeScolaire.objects.filter(pk=annee_id).first()
+    if not annee:
+        annee = AnneeScolaire.objects.filter(active=True).first()
+
+    if annee:
+        qs = qs.filter(semaine__annee_scolaire=annee)
+
+    etab = getattr(request, 'etablissement', None)
+    if not etab and getattr(request, 'user', None) and request.user.is_authenticated and not request.user.is_super_admin():
+        etab = request.user.etablissement
+    if etab:
+        qs = qs.filter(seance_groupes__groupe__etablissement=etab)
+
+    nb, _ = qs.delete()
+
+    user = getattr(request, 'user', None)
+    if user and user.is_authenticated:
+        try:
+            from core.models import ActivityLog
+            ActivityLog.objects.create(
+                user=user,
+                action='SUPPRESSION',
+                entite='Emploi du Temps Annuel',
+                description=f"Vidage complet de l'emploi du temps de l'année ({nb} séances supprimées)",
+                ip_address=request.META.get('REMOTE_ADDR', '127.0.0.1'),
+                etablissement=etab or getattr(user, 'etablissement', None),
+            )
+        except Exception:
+            pass
+
+    return JsonResponse({
+        'succes': True,
+        'success': True,
+        'message': f'Emploi du temps de l\'année entière vidé avec succès : {nb} séance(s) supprimée(s).',
+        'count': nb,
+    })
+
+
 # ─── Alias rétro-compatibles (anciens noms utilisés par le frontend) ──────────
 def get_groupes_compat(request):
     return groupes_collection(request)

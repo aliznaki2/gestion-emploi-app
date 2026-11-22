@@ -18,6 +18,7 @@ from .compat_views import (
     get_creneaux_compat, get_types_salles_compat, get_unites_compat,
     get_emploi_du_temps_compat, get_stats_compat,
     generer_semaine_compat, valider_semaine_compat, vider_semaine_compat,
+    vider_annee_compat,
     groupes_collection, groupe_detail,
     professeurs_collection, professeur_detail,
     demandes_profil_collection, demande_profil_detail,
@@ -91,6 +92,10 @@ urlpatterns = [
     path('semaines/<int:semaine_id>/valider', valider_semaine_compat, name='compat_valider'),
     path('vider-semaine/<int:semaine_id>', vider_semaine_compat, name='compat_vider'),
     path('vider-semaine/<int:semaine_id>/', vider_semaine_compat),
+    path('vider-annee', vider_annee_compat, name='compat_vider_annee'),
+    path('vider-annee/', vider_annee_compat),
+    path('vider-annee/<int:annee_id>', vider_annee_compat, name='compat_vider_annee_id'),
+    path('vider-annee/<int:annee_id>/', vider_annee_compat),
 
     # ─── Authentification JWT, Sécurité & Profil ─────────────────────────────
     path('auth/connexion/', ConnexionTokenView.as_view(), name='token_obtain_pair'),

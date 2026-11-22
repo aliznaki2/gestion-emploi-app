@@ -2888,6 +2888,22 @@ export default function Dashboard({ role = 'admin', onLogout }) {
     }
   }
 
+  // Clear full academic year
+  const handleViderAnnee = async () => {
+    const confirmation = window.confirm(
+      "ATTENTION ACTION MAJEURE :\n\nÊtes-vous absolument sûr de vouloir vider l'emploi du temps de TOUTE L'ANNÉE (toutes les semaines) ?\n\nCette action supprimera toutes les séances générées ou saisies sur l'ensemble de l'année scolaire (sauf celles verrouillées)."
+    )
+    if (!confirmation) return
+
+    try {
+      const res = await apiFetch(`${API}/vider-annee`, { method: 'POST' })
+      addToast(res?.message || "L'emploi du temps complet de l'année a été vidé", 'warning')
+      refreshSeances()
+    } catch (e) {
+      addToast(e.message, 'error')
+    }
+  }
+
   // Delete single session
   const handleDelete = async (seance) => {
     if (!window.confirm(`Supprimer la séance : ${seance.module_intitule || seance.module_code} ?`)) return
@@ -3735,6 +3751,14 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                         style={{ color: '#dc2626' }}
                       >
                         Vider la semaine
+                      </button>
+                      <button
+                        className="btn btn-ghost"
+                        onClick={handleViderAnnee}
+                        title="Attention : Vider l'emploi du temps de toutes les semaines de l'année complète"
+                        style={{ color: '#991b1b', fontWeight: 600, border: '1px dashed #f87171' }}
+                      >
+                        Vider toute l'année
                       </button>
                       <button
                         className="btn btn-warning"
