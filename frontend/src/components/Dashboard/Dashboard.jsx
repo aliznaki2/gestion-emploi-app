@@ -4,6 +4,8 @@ import { APP_NAME, NETWORK_NAME, useInstitute } from '../../config/branding'
 import './Dashboard.css'
 
 import { EmploiParRessource, PipelineGeneration } from './EmploiRessources'
+import EmploisFormateursAdmin from './EmploisFormateursAdmin'
+import { computeGroupSummaries, formatHeures } from './groupSummary'
 
 const API = 'http://localhost:3001/api'
 
@@ -117,16 +119,31 @@ const getSectionForGroupe = (g) => {
 const formatDate = d => d ? new Date(d).toLocaleDateString('fr-MA', { day: '2-digit', month: '2-digit', year: 'numeric' }) : ''
 
 const apiFetch = async (url, opts = {}) => {
-  const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts })
+  let token = ''
+  try {
+    token = window.localStorage.getItem('gestemploi_token') || ''
+  } catch {
+    token = ''
+  }
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(opts.headers || {}),
+  }
+  const r = await fetch(url, { ...opts, headers })
   if (!r.ok) {
     let errMsg = 'Erreur serveur'
+    let diagnostics = null
     try {
       const e = await r.json()
       const details = Array.isArray(e.details) ? e.details.join(' ') : e.details
+      diagnostics = Array.isArray(e.diagnostics) ? e.diagnostics : (e.resume?.phase3?.diagnostics || null)
       errMsg = e.error || e.message || e.detail || details || errMsg
       if (details && !String(errMsg).includes(details)) errMsg = `${errMsg} ${details}`
     } catch { }
-    throw new Error(errMsg)
+    const err = new Error(errMsg)
+    if (diagnostics) err.diagnostics = diagnostics
+    throw err
   }
   return r.json()
 }
@@ -311,7 +328,7 @@ function ToastContainer({ toasts }) {
 }
 
 // ─── Edit Modal ───────────────────────────────────────────────────────────────
-function EditModal({ seance, unites, salles, creneaux, professeurs, onClose, onSave, onDelete }) {
+function EditModal({ seance, role, unites, salles, creneaux, professeurs, onClose, onSave, onDelete }) {
   const [uniteId, setUniteId] = useState(seance.unite_id || '')
   const [creneauId, setCreneauId] = useState(seance.creneau_id)
   const [salleId, setSalleId] = useState(seance.salle_id || '')
@@ -375,6 +392,9 @@ function EditModal({ seance, unites, salles, creneaux, professeurs, onClose, onS
     if (!stillValid) setUniteId(relevantUnites[0].id)
   }, [relevantUnites, uniteId])
 
+  const estManuelle = seance.origine === 'manuelle'
+  const estVerrouillee = Boolean(seance.verrouillee)
+
   const handleSave = async () => {
     setLoading(true)
     try {
@@ -390,7 +410,22 @@ function EditModal({ seance, unites, salles, creneaux, professeurs, onClose, onS
           statut,
         })
       })
-      onSave()
+      onSave('Séance modifiée et verrouillée comme contrainte manuelle')
+    } catch (e) {
+      alert(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleUnlock = async () => {
+    if (!window.confirm(
+      'Rendre cette séance régénérable ?\n\nElle passera en mode automatique non verrouillé et pourra être replacée lors de la prochaine génération.'
+    )) return
+    setLoading(true)
+    try {
+      await apiFetch(`${API}/seances/${seance.id}/deverrouiller`, { method: 'POST' })
+      onSave('Séance déverrouillée — elle pourra être recalculée lors de la prochaine génération')
     } catch (e) {
       alert(e.message)
     } finally {
@@ -401,11 +436,27 @@ function EditModal({ seance, unites, salles, creneaux, professeurs, onClose, onS
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal-box" onClick={e => e.stopPropagation()}>
-        <h3>Modifier la séance</h3>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12 }}>
+          <h3 style={{ margin: 0 }}>Modifier la séance</h3>
+          {estManuelle ? (
+            <span className="manual-badge">Manuelle · Verrouillée</span>
+          ) : estVerrouillee ? (
+            <span className="lock-badge">Verrouillée</span>
+          ) : (
+            <span style={{ fontSize: 11, fontWeight: 600, color: '#64748b', background: '#f1f5f9', padding: '2px 7px', borderRadius: 4 }}>
+              Automatique
+            </span>
+          )}
+        </div>
         <div style={{ background: '#f8fafc', borderRadius: 8, padding: '12px 16px', marginBottom: 16, fontSize: 13, border: '1px solid #cbd5e1' }}>
           <div>Groupe : <strong>{seance.groupes?.map(g => formatGroupeDisplay(g.groupe_code)).join(', ') || '—'}</strong></div>
           <div style={{ color: '#475569', fontSize: 12, marginTop: 4 }}>
             Filière : <strong>{seance.filiere_nom || seance.filiere_code}</strong>
+          </div>
+          <div style={{ color: estManuelle || estVerrouillee ? '#3730a3' : '#64748b', fontSize: 11.5, marginTop: 6 }}>
+            {estManuelle || estVerrouillee
+              ? 'Cette séance est figée : elle sera conservée à l\'identique lors de la génération automatique.'
+              : 'Enregistrer une modification sur cette séance la figera comme contrainte manuelle.'}
           </div>
         </div>
 
@@ -500,14 +551,28 @@ function EditModal({ seance, unites, salles, creneaux, professeurs, onClose, onS
           </select>
         </div>
 
-        <div className="modal-actions" style={{ justifyContent: 'space-between' }}>
-          <button
-            type="button"
-            className="btn btn-danger"
-            onClick={() => onDelete(seance)}
-          >
-            Supprimer la séance
-          </button>
+        <div className="modal-actions" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => onDelete(seance)}
+              disabled={loading}
+            >
+              Supprimer la séance
+            </button>
+            {role === 'admin' && (estManuelle || estVerrouillee) && (
+              <button
+                type="button"
+                className="btn btn-warning"
+                onClick={handleUnlock}
+                disabled={loading}
+                title="Retirer le verrouillage manuel pour permettre à la génération automatique de replacer cette séance"
+              >
+                Rendre régénérable
+              </button>
+            )}
+          </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button type="button" className="btn btn-ghost" onClick={onClose}>Annuler</button>
             <button type="button" className="btn btn-primary" onClick={handleSave} disabled={loading}>
@@ -2601,6 +2666,16 @@ const DASH_NAV = [
     ),
   },
   {
+    id: 'emplois-formateurs',
+    label: 'Emplois formateurs',
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+        <path d="M8 2v4M16 2v4M3 10h18M9 14l2 2 4-4" />
+      </svg>
+    ),
+  },
+  {
     id: 'affectations',
     label: 'Affectations',
     icon: (
@@ -2695,10 +2770,14 @@ export default function Dashboard({ role = 'admin', onLogout }) {
   // Filters
   const [selectedSectionFilter, setSelectedSectionFilter] = useState('all')
   const [searchGroupe, setSearchGroupe] = useState('')
+  const [origineFilter, setOrigineFilter] = useState('all')
+  const [alertGroupesOnly, setAlertGroupesOnly] = useState(false)
+  const [showSyntheseGroupes, setShowSyntheseGroupes] = useState(false)
 
   // State flags & Modals
   const [loadingSeances, setLoadingSeances] = useState(false)
   const [loadingGen, setLoadingGen] = useState(false)
+  const [generationError, setGenerationError] = useState(null)
   const [editSeance, setEditSeance] = useState(null)
   const [openSelectModify, setOpenSelectModify] = useState(false)
   const [addPrefill, setAddPrefill] = useState(null)
@@ -2848,15 +2927,37 @@ export default function Dashboard({ role = 'admin', onLogout }) {
   // Generator for current week
   const handleGenerate = async () => {
     if (!selectedSemaine) return
-    if (!window.confirm(`Générer automatiquement l'emploi du temps pour la Semaine ${selectedSemaine.numero} ?\nLes séances brouillon non verrouillées de cette semaine seront recalculées.`)) return
+    const manuellesAvant = seances.filter(s => s.origine === 'manuelle' || s.verrouillee)
+    const nbManuelles = manuellesAvant.length
+    const confirmMsg = nbManuelles > 0
+      ? `Générer automatiquement l'emploi du temps pour la Semaine ${selectedSemaine.numero} ?\n\n${nbManuelles} séance(s) manuelle(s) / verrouillée(s) seront conservées à l'identique.\nSeules les séances automatiques non verrouillées seront recalculées.`
+      : `Générer automatiquement l'emploi du temps pour la Semaine ${selectedSemaine.numero} ?\nLes séances brouillon non verrouillées de cette semaine seront recalculées.`
+    if (!window.confirm(confirmMsg)) return
     setLoadingGen(true)
+    setGenerationError(null)
     try {
       const res = await apiFetch(`${API}/generer/${selectedSemaine.id}`, { method: 'POST' })
-      addToast(res.message, 'success')
+      const nbConservees = typeof res?.seances_manuelles_conservees === 'number'
+        ? res.seances_manuelles_conservees
+        : nbManuelles
+      addToast(
+        nbConservees > 0
+          ? `${res.message} (${nbConservees} séance(s) manuelle(s) conservée(s))`
+          : res.message,
+        'success'
+      )
+      const avertissements = res?.resume?.avertissements_manuels
+      if (Array.isArray(avertissements) && avertissements.length > 0) {
+        addToast(avertissements[0], 'warning')
+      }
       setDernierePipeline({ resume: res.resume, numero: selectedSemaine.numero })
       refreshSeances()
     } catch (e) {
       addToast(e.message, 'error')
+      setGenerationError({
+        message: e.message,
+        diagnostics: Array.isArray(e.diagnostics) ? e.diagnostics : [],
+      })
     } finally {
       setLoadingGen(false)
     }
@@ -3463,9 +3564,57 @@ export default function Dashboard({ role = 'admin', onLogout }) {
     return result
   }, [groupes, selectedSectionFilter, searchGroupe])
 
+  const groupSummaries = useMemo(
+    () => computeGroupSummaries(groupes, seances, stats),
+    [groupes, seances, stats]
+  )
+
+  const syntheseGlobaleGroupes = useMemo(() => {
+    const visibleGroupes = groupedSections.flatMap(sec => sec.groupes)
+    const totaux = { total: visibleGroupes.length, ok: 0, sous_charge: 0, surcharge: 0, conflit: 0, trous: 0 }
+    for (const g of visibleGroupes) {
+      const gs = groupSummaries[g.id]
+      if (!gs) continue
+      if (gs.statut === 'conflit') totaux.conflit += 1
+      else if (gs.statut === 'surcharge') totaux.surcharge += 1
+      else if (gs.statut === 'sous_charge') totaux.sous_charge += 1
+      else if (gs.statut === 'ok') totaux.ok += 1
+      totaux.trous += gs.trous
+    }
+    return { visibleGroupes, totaux }
+  }, [groupedSections, groupSummaries])
+
+  const displayedSections = useMemo(() => {
+    if (!alertGroupesOnly) return groupedSections
+    return groupedSections
+      .map(sec => ({
+        ...sec,
+        groupes: sec.groupes.filter(g => {
+          const st = groupSummaries[g.id]?.statut
+          return st === 'conflit' || st === 'surcharge' || st === 'sous_charge'
+        }),
+      }))
+      .filter(sec => sec.groupes.length > 0)
+  }, [groupedSections, alertGroupesOnly, groupSummaries])
+
+  const nbSeancesManuelles = useMemo(
+    () => seances.filter(s => s.origine === 'manuelle' || s.verrouillee).length,
+    [seances]
+  )
+
+  const filteredSeances = useMemo(() => {
+    if (origineFilter === 'manuelle') {
+      return seances.filter(s => s.origine === 'manuelle' || s.verrouillee)
+    }
+    if (origineFilter === 'auto') {
+      return seances.filter(s => s.origine !== 'manuelle' && !s.verrouillee)
+    }
+    return seances
+  }, [seances, origineFilter])
+
   // Lookup map: for fast rendering:
   // key: `${groupe.id}_${jour}_${seanceNum}` -> seance
-  const seanceMap = useMemo(() => {
+  const seanceMapAll = useMemo(() => {
     const map = {}
     for (const s of seances) {
       for (const g of (s.groupes || [])) {
@@ -3475,6 +3624,17 @@ export default function Dashboard({ role = 'admin', onLogout }) {
     }
     return map
   }, [seances])
+
+  const seanceMap = useMemo(() => {
+    const map = {}
+    for (const s of filteredSeances) {
+      for (const g of (s.groupes || [])) {
+        const key = `${g.groupe_id}_${s.jour}_${s.numero_seance}`
+        map[key] = s
+      }
+    }
+    return map
+  }, [filteredSeances])
 
   // Export CSV in the EXACT 24-columns layout
   const handleExportCSV = () => {
@@ -3624,6 +3784,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
               {activeNav === 'emploi' && 'Emploi du temps'}
               {activeNav === 'groupes' && 'Gestion des Groupes'}
               {activeNav === 'profs' && 'Gestion des Formateurs'}
+              {activeNav === 'emplois-formateurs' && 'Emplois des formateurs'}
               {activeNav === 'affectations' && 'Affectations Groupe + Module'}
               {activeNav === 'demandes' && 'Validation des profils formateurs'}
               {activeNav === 'salles' && 'Salles et Locaux'}
@@ -3661,7 +3822,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                   { id: 'seances', label: 'Séances cette semaine', value: seances.length, tone: 'blue', icon: DASH_NAV[0].icon },
                   { id: 'groupes', label: 'Groupes actifs', value: groupes.length, tone: 'green', icon: DASH_NAV[1].icon },
                   { id: 'formateurs', label: 'Formateurs', value: professeurs.length, tone: 'violet', icon: DASH_NAV[2].icon },
-                  { id: 'salles', label: 'Salles', value: salles.length, tone: 'amber', icon: DASH_NAV[5].icon },
+                  { id: 'salles', label: 'Salles', value: salles.length, tone: 'amber', icon: DASH_NAV.find(n => n.id === 'salles')?.icon },
                 ].map(kpi => (
                   <div key={kpi.id} className="stat-card">
                     <div className={`stat-icon ${kpi.tone}`} aria-hidden="true">{kpi.icon}</div>
@@ -3720,6 +3881,19 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                 </div>
 
                 </>)}
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <label>Origine :</label>
+                  <select
+                    value={origineFilter}
+                    onChange={e => setOrigineFilter(e.target.value)}
+                    style={{ minWidth: 165 }}
+                  >
+                    <option value="all">Toutes ({seances.length})</option>
+                    <option value="manuelle">Manuelles uniquement ({nbSeancesManuelles})</option>
+                    <option value="auto">Automatiques uniquement ({seances.length - nbSeancesManuelles})</option>
+                  </select>
+                </div>
 
                 <div style={{ flex: 1 }} />
 
@@ -3794,6 +3968,41 @@ export default function Dashboard({ role = 'admin', onLogout }) {
               </div>
 
               {/* ── Les trois emplois : formateurs d'abord, stagiaires et salles en découlent ── */}
+              {generationError && (
+                <div style={{
+                  background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 10,
+                  padding: '12px 16px', margin: '12px 0', color: '#991b1b', fontSize: 13,
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    <strong>Échec de génération : {generationError.message}</strong>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => setActiveNav('emplois-formateurs')}
+                        style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+                      >
+                        Configurer les emplois formateurs →
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => setGenerationError(null)}
+                        style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+                      >
+                        Fermer
+                      </button>
+                    </div>
+                  </div>
+                  {generationError.diagnostics && generationError.diagnostics.length > 0 && (
+                    <ul style={{ margin: '8px 0 0 18px', padding: 0 }}>
+                      {generationError.diagnostics.map((d, idx) => (
+                        <li key={idx} style={{ marginTop: 2 }}>{d}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', margin: '12px 0 4px' }}>
                 {[
                   { id: 'formateurs', label: '1 · Emploi des formateurs' },
@@ -3832,6 +4041,8 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                     {' · '}
                     <strong>{seances.length}</strong> séances planifiées
                     {' · '}
+                    <span style={{ color: '#4338ca', fontWeight: 600 }}>{nbSeancesManuelles} manuelles/verrouillées</span>
+                    {' · '}
                     <span style={{ color: '#16a34a' }}>{seances.filter(s => s.statut === 'valide').length} validées</span>
                     {' · '}
                     <span style={{ color: '#d97706' }}>{seances.filter(s => s.statut === 'brouillon').length} brouillon</span>
@@ -3839,7 +4050,138 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                 )}
               </div>
 
+              {nbSeancesManuelles > 0 && (
+                <div style={{
+                  background: '#eef2ff',
+                  border: '1px solid #c7d2fe',
+                  borderRadius: 6,
+                  padding: '8px 14px',
+                  margin: '0 0 10px',
+                  fontSize: 12.5,
+                  color: '#312e81',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                }}>
+                  <span>
+                    <span className="manual-badge" style={{ marginRight: 8 }}>Manuelle</span>
+                    <strong>{nbSeancesManuelles} séance(s) manuelle(s) / verrouillée(s)</strong> seront conservées à l'identique lors de la génération.
+                  </span>
+                  <span style={{ fontSize: 11.5, color: '#4338ca' }}>
+                    Légende : bordure indigo = séance figée · cliquez sur une séance pour la modifier ou la rendre régénérable.
+                  </span>
+                </div>
+              )}
+
               {emploiVue === 'stagiaires' && (<>
+              {/* ── Synthèse compacte par groupe ── */}
+              <div className="group-summary-strip">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <strong style={{ color: '#0f2d5e' }}>
+                    Synthèse groupes ({syntheseGlobaleGroupes.totaux.total}) :
+                  </strong>
+                  <span className="gs-alert-pill gs-alert-ok">
+                    {syntheseGlobaleGroupes.totaux.ok} conformes
+                  </span>
+                  {syntheseGlobaleGroupes.totaux.sous_charge > 0 && (
+                    <span className="gs-alert-pill gs-alert-sous_charge">
+                      {syntheseGlobaleGroupes.totaux.sous_charge} sous-charge
+                    </span>
+                  )}
+                  {syntheseGlobaleGroupes.totaux.surcharge > 0 && (
+                    <span className="gs-alert-pill gs-alert-surcharge">
+                      {syntheseGlobaleGroupes.totaux.surcharge} surcharge
+                    </span>
+                  )}
+                  {syntheseGlobaleGroupes.totaux.conflit > 0 && (
+                    <span className="gs-alert-pill gs-alert-conflit">
+                      {syntheseGlobaleGroupes.totaux.conflit} conflit(s)
+                    </span>
+                  )}
+                  <span style={{ color: syntheseGlobaleGroupes.totaux.trous > 0 ? '#b45309' : '#475569', fontWeight: 600 }}>
+                    Trous totaux : {syntheseGlobaleGroupes.totaux.trous}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {(syntheseGlobaleGroupes.totaux.conflit + syntheseGlobaleGroupes.totaux.surcharge + syntheseGlobaleGroupes.totaux.sous_charge > 0 || alertGroupesOnly) && (
+                    <button
+                      type="button"
+                      className={`btn ${alertGroupesOnly ? 'btn-warning' : 'btn-ghost'}`}
+                      style={{ padding: '4px 10px', fontSize: 12 }}
+                      onClick={() => setAlertGroupesOnly(v => !v)}
+                    >
+                      {alertGroupesOnly
+                        ? 'Afficher tous les groupes'
+                        : `Alertes uniquement (${syntheseGlobaleGroupes.totaux.conflit + syntheseGlobaleGroupes.totaux.surcharge + syntheseGlobaleGroupes.totaux.sous_charge})`}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`btn ${showSyntheseGroupes ? 'btn-primary' : 'btn-ghost'}`}
+                    style={{ padding: '4px 10px', fontSize: 12 }}
+                    onClick={() => setShowSyntheseGroupes(v => !v)}
+                  >
+                    {showSyntheseGroupes ? 'Masquer le récapitulatif' : 'Récapitulatif détaillé'}
+                  </button>
+                </div>
+              </div>
+
+              {showSyntheseGroupes && syntheseGlobaleGroupes.visibleGroupes.length > 0 && (
+                <div className="group-summary-drawer">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Groupe</th>
+                        <th>Réalisé / Prévu</th>
+                        <th>Séances</th>
+                        <th>Jours présence</th>
+                        <th>Trous</th>
+                        <th>Matin / Après-midi</th>
+                        <th>Statut</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {syntheseGlobaleGroupes.visibleGroupes.map(g => {
+                        const gs = groupSummaries[g.id]
+                        if (!gs) return null
+                        const ecartSigne = gs.ecartPrevu !== null
+                          ? (gs.ecartPrevu > 0 ? `+${formatHeures(gs.ecartPrevu)}` : formatHeures(gs.ecartPrevu))
+                          : null
+                        return (
+                          <tr key={g.id}>
+                            <td style={{ fontWeight: 700, color: '#0f172a' }}>{formatGroupeDisplay(g.code)}</td>
+                            <td>
+                              <strong>{formatHeures(gs.heures)} h</strong>
+                              {gs.heuresPrevues !== null ? (
+                                <span style={{ color: '#475569', marginLeft: 4 }}>
+                                  / {formatHeures(gs.heuresPrevues)} h ({ecartSigne} h)
+                                </span>
+                              ) : (
+                                <span style={{ color: '#94a3b8', marginLeft: 4 }}>(prévision indisponible)</span>
+                              )}
+                            </td>
+                            <td>{gs.nbSeances}</td>
+                            <td>{gs.joursPresence} j</td>
+                            <td className={gs.trous > 0 ? 'gs-trou-warn' : ''}>{gs.trous}</td>
+                            <td>
+                              M : {gs.nbMatin} ({formatHeures(gs.heuresMatin)} h) · AM : {gs.nbApm} ({formatHeures(gs.heuresApm)} h)
+                            </td>
+                            <td title={gs.alerteMotif || ''}>
+                              <span className={`gs-alert-pill gs-alert-${gs.statut}`}>{gs.label}</span>
+                              {gs.alerteMotif && (
+                                <span style={{ marginLeft: 6, fontSize: 11, color: '#64748b' }}>{gs.alerteMotif}</span>
+                              )}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
               {/* ── Notice Admin Edit ── */}
               <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 6, padding: '10px 16px', margin: '14px 0 8px', fontSize: 12.5, color: '#1e40af', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span>
@@ -3852,10 +4194,10 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                 <div className="loading-state">
                   Chargement de l'emploi du temps de la semaine {selectedSemaine?.numero}…
                 </div>
-              ) : groupedSections.length === 0 ? (
+              ) : displayedSections.length === 0 ? (
                 <div className="empty-state">
                   <h3>Aucun groupe trouvé</h3>
-                  <p>Essayez de modifier vos filtres de recherche ou de section.</p>
+                  <p>Essayez de modifier vos filtres de recherche, d'alerte ou de section.</p>
                 </div>
               ) : (
                 <div className="table-container">
@@ -3945,7 +4287,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                     </thead>
 
                     <tbody>
-                      {groupedSections.map(section => (
+                      {displayedSections.map(section => (
                         <Fragment key={section.id}>
                           {/* ── Section Title Banner (e.g. DEV 1ÈRE ANNÉE, DEV 2ÈME ANNÉE) ── */}
                           <tr className="section-divider-row">
@@ -3956,25 +4298,77 @@ export default function Dashboard({ role = 'admin', onLogout }) {
 
                           {section.groupes.map(groupe => {
                             const displayCode = formatGroupeDisplay(groupe.code)
+                            const gs = groupSummaries[groupe.id]
+                            const ecartStr = gs?.ecartPrevu !== null && gs?.ecartPrevu !== undefined && gs.ecartPrevu !== 0
+                              ? ` (${gs.ecartPrevu > 0 ? '+' : ''}${formatHeures(gs.ecartPrevu)} h)`
+                              : ''
 
                             return (
                               <Fragment key={groupe.id}>
                                 {/* ROW 1: FORMATEUR */}
                                 <tr>
-                                  <td rowSpan={3} className="groupe">{displayCode}</td>
+                                  <td
+                                    rowSpan={3}
+                                    className="groupe group-summary-cell"
+                                    title={gs ? (
+                                      `${displayCode} — ${gs.label}` +
+                                      (gs.alerteMotif ? ` (${gs.alerteMotif})` : '') +
+                                      ` | Réalisé : ${formatHeures(gs.heures)} h` +
+                                      (gs.heuresPrevues !== null ? ` / Prévu : ${formatHeures(gs.heuresPrevues)} h${ecartStr}` : '') +
+                                      ` | ${gs.nbSeances} séance(s) sur ${gs.joursPresence} jour(s)` +
+                                      ` | ${gs.trous} trou(x)` +
+                                      ` | Matin : ${gs.nbMatin} (${formatHeures(gs.heuresMatin)} h) · Après-midi : ${gs.nbApm} (${formatHeures(gs.heuresApm)} h)`
+                                    ) : displayCode}
+                                  >
+                                    <div className="group-summary-head">
+                                      <span>{displayCode}</span>
+                                      {gs && (
+                                        <span className={`gs-alert-pill gs-alert-${gs.statut}`}>
+                                          {gs.label}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {gs && (
+                                      <div className="group-summary-meta">
+                                        <div className="group-summary-line">
+                                          <span>
+                                            <strong>
+                                              {gs.heuresPrevues !== null
+                                                ? `${formatHeures(gs.heures)} / ${formatHeures(gs.heuresPrevues)} h`
+                                                : `${formatHeures(gs.heures)} h`}
+                                            </strong>
+                                          </span>
+                                          <span>{gs.nbSeances} séan.</span>
+                                        </div>
+                                        <div className="group-summary-line">
+                                          <span>{gs.joursPresence} j prés.</span>
+                                          <span className={gs.trous > 0 ? 'gs-trou-warn' : ''}>
+                                            {gs.trous} trou{gs.trous > 1 ? 's' : ''}
+                                          </span>
+                                        </div>
+                                        <div className="group-summary-line">
+                                          <span>M {gs.nbMatin} ({formatHeures(gs.heuresMatin)}h)</span>
+                                          <span>AM {gs.nbApm} ({formatHeures(gs.heuresApm)}h)</span>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </td>
                                   <td className="type">FORMATEUR</td>
 
                                   {ALL_24_SLOTS.map(slot => {
                                     const s = seanceMap[`${groupe.id}_${slot.jour}_${slot.seance}`]
+                                    const underlying = seanceMapAll[`${groupe.id}_${slot.jour}_${slot.seance}`]
                                     const profLabel = s ? formatProfDisplay(s.professeurs) : ''
+                                    const estManuelle = s && s.origine === 'manuelle'
+                                    const estVerrouillee = s && Boolean(s.verrouillee)
 
                                     return (
                                       <td
                                         key={`prof_${groupe.id}_${slot.jour}_${slot.seance}`}
-                                        className={s ? 'cell-clickable' : 'vide cell-clickable'}
-                                        onClick={() => s ? setEditSeance(s) : handleCellClickEmpty(groupe, slot.jour, slot.seance)}
+                                        className={s ? `${estManuelle || estVerrouillee ? 'cell-manuelle ' : ''}cell-clickable` : 'vide cell-clickable'}
+                                        onClick={() => (s || underlying) ? setEditSeance(s || underlying) : handleCellClickEmpty(groupe, slot.jour, slot.seance)}
                                         title={s
-                                          ? `${s.module_intitule} | Formateur: ${s.professeurs?.map(p => p.prof_nom).join(', ') || '—'} | Salle: ${s.salle_nom || (s.mode === 'distance' ? 'TEAM' : '—')} | Cliquez pour modifier`
+                                          ? `${s.module_intitule} | Formateur: ${s.professeurs?.map(p => p.prof_nom).join(', ') || '—'} | Salle: ${s.salle_nom || (s.mode === 'distance' ? 'TEAM' : '—')}${estManuelle ? ' | [Manuelle · Verrouillée]' : estVerrouillee ? ' | [Verrouillée]' : ''} | Cliquez pour modifier`
                                           : `Cliquer pour ajouter une séance (${displayCode} - ${slot.jourNom} S${slot.seance})`
                                         }
                                       >
@@ -3992,20 +4386,29 @@ export default function Dashboard({ role = 'admin', onLogout }) {
 
                                   {ALL_24_SLOTS.map(slot => {
                                     const s = seanceMap[`${groupe.id}_${slot.jour}_${slot.seance}`]
+                                    const underlying = seanceMapAll[`${groupe.id}_${slot.jour}_${slot.seance}`]
+                                    const estManuelle = s && s.origine === 'manuelle'
+                                    const estVerrouillee = s && Boolean(s.verrouillee)
 
                                     return (
                                       <td
                                         key={`mod_${groupe.id}_${slot.jour}_${slot.seance}`}
-                                        className={s ? 'module cell-clickable' : 'vide cell-clickable'}
-                                        onClick={() => s ? setEditSeance(s) : handleCellClickEmpty(groupe, slot.jour, slot.seance)}
+                                        className={s ? `module ${estManuelle || estVerrouillee ? 'cell-manuelle ' : ''}cell-clickable` : 'vide cell-clickable'}
+                                        onClick={() => (s || underlying) ? setEditSeance(s || underlying) : handleCellClickEmpty(groupe, slot.jour, slot.seance)}
                                         title={s
-                                          ? `${s.module_intitule} (${s.module_code})${s.nature === 'examen' ? ' — EFM (examen de fin de module)' : ''} | Cliquez pour modifier`
+                                          ? `${s.module_intitule} (${s.module_code})${s.nature === 'examen' ? ' — EFM (examen de fin de module)' : ''}${estManuelle ? ' | [Manuelle · Verrouillée]' : estVerrouillee ? ' | [Verrouillée]' : ''} | Cliquez pour modifier`
                                           : `Cliquer pour ajouter une séance (${displayCode} - ${slot.jourNom} S${slot.seance})`
                                         }
                                       >
                                         {s ? (
                                           <span style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
-                                            {s.nature === 'examen' && <span className="efm-badge">EFM</span>}
+                                            {(s.nature === 'examen' || estManuelle || estVerrouillee) && (
+                                              <span style={{ display: 'inline-flex', gap: 3, flexWrap: 'wrap' }}>
+                                                {s.nature === 'examen' && <span className="efm-badge">EFM</span>}
+                                                {estManuelle && <span className="manual-badge">Manuelle</span>}
+                                                {!estManuelle && estVerrouillee && <span className="lock-badge">Verrouillée</span>}
+                                              </span>
+                                            )}
                                             <span>{s.module_intitule || s.module_code}</span>
                                           </span>
                                         ) : ''}
@@ -4020,14 +4423,20 @@ export default function Dashboard({ role = 'admin', onLogout }) {
 
                                   {ALL_24_SLOTS.map(slot => {
                                     const s = seanceMap[`${groupe.id}_${slot.jour}_${slot.seance}`]
+                                    const underlying = seanceMapAll[`${groupe.id}_${slot.jour}_${slot.seance}`]
                                     const salleLabel = s ? (s.salle_nom || (s.mode === 'distance' ? 'TEAM' : '—')) : ''
+                                    const estManuelle = s && s.origine === 'manuelle'
+                                    const estVerrouillee = s && Boolean(s.verrouillee)
 
                                     return (
                                       <td
                                         key={`sal_${groupe.id}_${slot.jour}_${slot.seance}`}
-                                        className={s ? 'cell-clickable' : 'vide cell-clickable'}
-                                        onClick={() => s ? setEditSeance(s) : handleCellClickEmpty(groupe, slot.jour, slot.seance)}
-                                        title={s ? `Salle: ${salleLabel} | Cliquez pour modifier` : `Cliquer pour ajouter une séance (${displayCode} - ${slot.jourNom} S${slot.seance})`}
+                                        className={s ? `${estManuelle || estVerrouillee ? 'cell-manuelle ' : ''}cell-clickable` : 'vide cell-clickable'}
+                                        onClick={() => (s || underlying) ? setEditSeance(s || underlying) : handleCellClickEmpty(groupe, slot.jour, slot.seance)}
+                                        title={s
+                                          ? `Salle: ${salleLabel}${estManuelle ? ' | [Manuelle · Verrouillée]' : estVerrouillee ? ' | [Verrouillée]' : ''} | Cliquez pour modifier`
+                                          : `Cliquer pour ajouter une séance (${displayCode} - ${slot.jourNom} S${slot.seance})`
+                                        }
                                       >
                                         {salleLabel}
                                       </td>
@@ -4053,7 +4462,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                 ) : (
                   <EmploiParRessource
                     mode={emploiVue === 'formateurs' ? 'formateur' : 'salle'}
-                    seances={seances}
+                    seances={filteredSeances}
                     professeurs={professeurs}
                     salles={salles}
                     jours={JOURS}
@@ -5944,6 +6353,18 @@ export default function Dashboard({ role = 'admin', onLogout }) {
               </div>
             </div>
           )}
+
+          {/* ── EMPLOIS FIXES & CONTRATS FORMATEURS VIEW ── */}
+          {activeNav === 'emplois-formateurs' && (
+            <EmploisFormateursAdmin
+              professeurs={professeurs}
+              creneaux={creneaux}
+              semaines={semaines}
+              selectedSemaine={selectedSemaine}
+              apiFetch={apiFetch}
+              addToast={addToast}
+            />
+          )}
           {/* ── INDISPONIBILITÉS VIEW ── */}
           {activeNav === 'indispos' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -6089,14 +6510,15 @@ export default function Dashboard({ role = 'admin', onLogout }) {
       {editSeance && (
         <EditModal
           seance={editSeance}
+          role={role}
           unites={unites}
           salles={salles}
           creneaux={creneaux}
           professeurs={professeurs}
           onClose={() => setEditSeance(null)}
-          onSave={() => {
+          onSave={(msg) => {
             setEditSeance(null)
-            addToast('Séance mise à jour avec succès', 'success')
+            addToast(msg || 'Séance mise à jour avec succès', 'success')
             refreshSeances()
           }}
           onDelete={handleDelete}

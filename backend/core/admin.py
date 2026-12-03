@@ -6,7 +6,8 @@ from django.contrib.auth.admin import UserAdmin
 from .models import (
     Utilisateur, Secteur, Filiere, Groupe, TypeSalle, Salle,
     Module, AnneeScolaire, Semestre, Semaine, Professeur,
-    Creneau, Disponibilite, UniteEnseignement, UniteGroupe,
+    Creneau, Disponibilite, ContratFormateur, EmploiFormateur,
+    UniteEnseignement, UniteGroupe,
     VolumeHoraire, UniteProfesseur, Passage, TacheGeneration,
     Journal, Seance, SeanceGroupe, SeanceProfesseur,
     AffectationEnseignement,
@@ -106,6 +107,20 @@ class DisponibiliteAdmin(admin.ModelAdmin):
     search_fields = ('professeur__nom_complet', 'professeur__matricule')
 
 
+@admin.register(ContratFormateur)
+class ContratFormateurAdmin(admin.ModelAdmin):
+    list_display = ('reference', 'professeur', 'date_debut', 'date_fin', 'volume_horaire_hebdo', 'statut')
+    list_filter = ('statut', 'etablissement')
+    search_fields = ('reference', 'professeur__nom_complet', 'professeur__matricule')
+
+
+@admin.register(EmploiFormateur)
+class EmploiFormateurAdmin(admin.ModelAdmin):
+    list_display = ('professeur', 'creneau', 'type', 'libelle', 'date_debut', 'date_fin', 'contrat', 'actif')
+    list_filter = ('type', 'actif', 'creneau__jour', 'creneau__numero_seance')
+    search_fields = ('professeur__nom_complet', 'professeur__matricule', 'libelle', 'contrat__reference')
+
+
 class UniteGroupeInline(admin.TabularInline):
     model = UniteGroupe
     extra = 1
@@ -171,8 +186,8 @@ class SeanceProfesseurInline(admin.TabularInline):
 
 @admin.register(Seance)
 class SeanceAdmin(admin.ModelAdmin):
-    list_display = ('id', 'unite', 'semaine', 'creneau', 'salle', 'professeur', 'mode', 'nature', 'statut', 'verrouillee')
-    list_filter = ('semaine', 'statut', 'mode', 'nature', 'verrouillee', 'creneau__jour')
+    list_display = ('id', 'unite', 'semaine', 'creneau', 'salle', 'professeur', 'mode', 'nature', 'statut', 'origine', 'verrouillee')
+    list_filter = ('semaine', 'statut', 'origine', 'mode', 'nature', 'verrouillee', 'creneau__jour')
     search_fields = ('unite__module__code', 'salle__nom', 'professeur__nom_complet')
     inlines = [SeanceGroupeInline, SeanceProfesseurInline]
 

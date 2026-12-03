@@ -11,7 +11,8 @@ from .views import (
     GenerationViewSet, CalculerPassagesView, SeanceViewSet, ValiderSemaineView,
     ImportAvancementView, SemaineViewSet, GroupeViewSet,
     ProfesseurViewSet, SalleViewSet, CreneauViewSet,
-    ModuleViewSet, DisponibiliteViewSet
+    ModuleViewSet, DisponibiliteViewSet,
+    ContratFormateurViewSet, EmploiFormateurViewSet,
 )
 from .compat_views import (
     health_check, get_semaines_compat, init_semaines_compat,
@@ -41,6 +42,8 @@ router.register(r'salles', SalleViewSet, basename='salle')
 router.register(r'creneaux', CreneauViewSet, basename='creneau')
 router.register(r'modules', ModuleViewSet, basename='module')
 router.register(r'disponibilites', DisponibiliteViewSet, basename='disponibilite')
+router.register(r'contrats-formateurs', ContratFormateurViewSet, basename='contrat-formateur')
+router.register(r'emplois-formateurs', EmploiFormateurViewSet, basename='emploi-formateur')
 
 urlpatterns = [
     # ─── Routes Directes pour le Dashboard React (Compatibilité Port 3001) ───
@@ -57,6 +60,7 @@ urlpatterns = [
     path('seances/<int:pk>', SeanceViewSet.as_view({
         'get': 'retrieve', 'put': 'update', 'patch': 'partial_update', 'delete': 'destroy'
     }), name='compat_seance_detail'),
+    path('seances/<int:pk>/deverrouiller', SeanceViewSet.as_view({'post': 'deverrouiller'}), name='compat_seance_deverrouiller'),
 
     # ─── CRUD Données de Base (sans slash final, format attendu par React) ───
     path('groupes', groupes_collection, name='compat_groupes'),

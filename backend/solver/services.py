@@ -20,6 +20,7 @@ from core.models import (
 )
 from .heures import CalculateurHeures
 from .decoupage import DecoupeurSeances
+from .emploi_formateurs import charger_emplois_formateurs_semaine
 from .placement import ModelePlacement, ResultatPlacement
 from .indisponibilites import resoudre_indisponibilites, creneaux_par_jour
 from .donnees import Donnees
@@ -68,14 +69,166 @@ class GenerateurEmploiDuTemps:
 
     @staticmethod
     def _est_conservee(seance: Seance, cibles_ids) -> bool:
-        """Une séance est conservée si elle est validée, verrouillée, ou si c'est le
-        brouillon d'un groupe qui n'est pas régénéré (génération ciblée)."""
-        if seance.verrouillee or seance.statut == Seance.STATUT_VALIDE:
+        """Une séance est conservée si elle est manuelle, verrouillée, validée, ou si
+        c'est le brouillon d'un groupe qui n'est pas régénéré (génération ciblée)."""
+        if (
+            seance.verrouillee
+            or seance.origine == Seance.ORIGINE_MANUELLE
+            or seance.statut == Seance.STATUT_VALIDE
+        ):
             return True
         if cibles_ids is None:
             return False
         gids = {sg.groupe_id for sg in seance.seance_groupes.all()}
         return bool(gids) and gids.isdisjoint(cibles_ids)
+
+    @staticmethod
+    def _profs_de_seance(seance: Seance) -> List[int]:
+        ids = [sp.professeur_id for sp in seance.seance_professeurs.all()]
+        if seance.professeur_id and seance.professeur_id not in ids:
+            ids.insert(0, seance.professeur_id)
+        return list(dict.fromkeys(ids))
+
+    def _valider_seances_fixes(
+        self,
+        conservees: List[Seance],
+        professeurs_map: Dict[int, Professeur],
+        emplois_fixes: Dict,
+        profs_sans_emploi: set,
+        contrats_profs: Dict[int, dict],
+        charges_conservees: Dict[int, float],
+        groupes_off_semaine: set,
+        groupes_jours_off: Dict[int, set],
+        profs_jours_off: Dict[int, set],
+        creneaux_fermes: set,
+    ) -> List[str]:
+        """Valide la cohérence des séances manuelles/verrouillées avant la génération CP-SAT."""
+        erreurs: List[str] = []
+        vues_profs: Dict[tuple, Seance] = {}
+        vues_groupes: Dict[tuple, Seance] = {}
+        vues_salles: Dict[tuple, Seance] = {}
+
+        for s in conservees:
+            est_manuelle = s.origine == Seance.ORIGINE_MANUELLE or s.verrouillee
+            mod_code = s.unite.module.code if s.unite_id else f"UE#{s.unite_id}"
+            pids = self._profs_de_seance(s)
+            gids = [sg.groupe_id for sg in s.seance_groupes.all()]
+
+            # 1. Conflits entre séances fixes conservées
+            for pid in pids:
+                cle = (pid, s.creneau_id)
+                autre = vues_profs.get(cle)
+                if autre and (est_manuelle or autre.origine == Seance.ORIGINE_MANUELLE or autre.verrouillee):
+                    nom = getattr(professeurs_map.get(pid), 'nom_complet', f"#{pid}")
+                    erreurs.append(
+                        f"Conflit formateur sur séance manuelle #{s.id} ({mod_code}, {s.creneau}) : "
+                        f"{nom} déjà occupé par la séance #{autre.id}."
+                    )
+                else:
+                    vues_profs[cle] = s
+
+            for sg in s.seance_groupes.all():
+                cle = (sg.groupe_id, s.creneau_id)
+                autre = vues_groupes.get(cle)
+                if autre and (est_manuelle or autre.origine == Seance.ORIGINE_MANUELLE or autre.verrouillee):
+                    erreurs.append(
+                        f"Conflit groupe sur séance manuelle #{s.id} ({mod_code}, {s.creneau}) : "
+                        f"groupe {sg.groupe.code} déjà occupé par la séance #{autre.id}."
+                    )
+                else:
+                    vues_groupes[cle] = s
+
+            if s.salle_id and s.mode != Seance.MODE_DISTANCE and not (
+                s.salle and s.salle.type_salle.code == 'TEAM'
+            ):
+                cle = (s.salle_id, s.creneau_id)
+                autre = vues_salles.get(cle)
+                if autre and (est_manuelle or autre.origine == Seance.ORIGINE_MANUELLE or autre.verrouillee):
+                    erreurs.append(
+                        f"Conflit de salle sur séance manuelle #{s.id} ({mod_code}, {s.creneau}) : "
+                        f"salle {s.salle.nom} déjà occupée par la séance #{autre.id}."
+                    )
+                else:
+                    vues_salles[cle] = s
+
+            if not est_manuelle:
+                continue
+
+            # 2. Contraintes d'établissement / indisponibilités
+            if s.creneau_id in creneaux_fermes:
+                erreurs.append(
+                    f"Séance manuelle #{s.id} ({mod_code}, {s.creneau}) placée sur un créneau fermé globalement."
+                )
+            for sg in s.seance_groupes.all():
+                if sg.groupe_id in groupes_off_semaine or s.creneau.jour in groupes_jours_off.get(sg.groupe_id, set()):
+                    erreurs.append(
+                        f"Séance manuelle #{s.id} ({mod_code}, {s.creneau}) : le groupe {sg.groupe.code} est indisponible."
+                    )
+
+            # 3. Cohérence avec l'emploi fixe & contrat du formateur
+            for pid in pids:
+                prof_obj = professeurs_map.get(pid)
+                nom = prof_obj.nom_complet if prof_obj else f"#{pid}"
+                if s.creneau.jour in profs_jours_off.get(pid, set()):
+                    erreurs.append(
+                        f"Séance manuelle #{s.id} ({mod_code}, {s.creneau}) : {nom} est en congé/indisponibilité."
+                    )
+                if pid in profs_sans_emploi:
+                    erreurs.append(
+                        f"Séance manuelle #{s.id} ({mod_code}, {s.creneau}) : emploi fixe non configuré "
+                        f"pour {nom} sur la semaine {self.semaine.numero}."
+                    )
+                    continue
+                c_info = contrats_profs.get(pid) or {}
+                if c_info.get('statut') != 'aucun' and not c_info.get('valide', True):
+                    erreurs.append(
+                        f"Séance manuelle #{s.id} ({mod_code}, {s.creneau}) : "
+                        f"{c_info.get('motif_invalide', 'Contrat invalide')} pour {nom}."
+                    )
+                    continue
+                entry = emplois_fixes.get((pid, s.creneau_id))
+                if entry is None:
+                    erreurs.append(
+                        f"Séance manuelle #{s.id} ({mod_code}, {s.creneau}) : créneau non configuré dans "
+                        f"l'emploi fixe de {nom}."
+                    )
+                elif entry.get('type') == 'indisponible':
+                    motif = f" ({entry['libelle']})" if entry.get('libelle') else ""
+                    erreurs.append(
+                        f"Séance manuelle #{s.id} ({mod_code}, {s.creneau}) en conflit avec l'emploi fixe "
+                        f"de {nom} : créneau marqué indisponible{motif}."
+                    )
+                elif entry.get('type') == 'cours' and not entry.get('lie_a_seance'):
+                    lib = f" ({entry['libelle']})" if entry.get('libelle') else ""
+                    erreurs.append(
+                        f"Séance manuelle #{s.id} ({mod_code}, {s.creneau}) en conflit avec un cours fixe "
+                        f"de {nom}{lib}."
+                    )
+
+        # 4. Vérification du plafond contractuel / hebdomadaire sur les séances manuelles
+        profs_manuels = {
+            pid for s in conservees if (s.origine == Seance.ORIGINE_MANUELLE or s.verrouillee)
+            for pid in self._profs_de_seance(s)
+        }
+        for pid in sorted(profs_manuels):
+            prof_obj = professeurs_map.get(pid)
+            if not prof_obj:
+                continue
+            c_info = contrats_profs.get(pid) or {}
+            plaf_prof = float(prof_obj.heures_max_semaine) if prof_obj.heures_max_semaine else None
+            plaf_ctr = float(c_info['volume_horaire_hebdo']) if c_info.get('volume_horaire_hebdo') else None
+            if plaf_prof is not None and plaf_ctr is not None:
+                plafond_eff = min(plaf_prof, plaf_ctr)
+            else:
+                plafond_eff = plaf_ctr if plaf_ctr is not None else plaf_prof
+            charge = charges_conservees.get(pid, 0.0)
+            if plafond_eff is not None and charge > plafond_eff + 1e-6:
+                erreurs.append(
+                    f"Séances manuelles de {prof_obj.nom_complet} ({charge:g} h) dépassent le plafond "
+                    f"hebdomadaire ({plafond_eff:g} h)."
+                )
+
+        return erreurs
 
     def _etendre_aux_groupes_fusionnes(self, groupes_ids) -> set:
         """Ajoute les groupes qui partagent une unité fusionnée avec un groupe ciblé.
@@ -183,16 +336,112 @@ class GenerateurEmploiDuTemps:
                 groupes_off_semaine=groupes_off_semaine,
                 profs_jours_off=profs_jours_off,
             )
+            for alerte_vol in calculateur.avertissements_volumes:
+                self._log(Journal.NIVEAU_WARNING, alerte_vol)
 
             resume['phase1'] = self._resume_phase1(previsions, donnees)
+            resume['avertissements_manuels'] = list(calculateur.avertissements_volumes)
+
+            # ─── Chargement et validation des séances conservées (manuelles / validées) ───
+            creneaux = list(Creneau.objects.all().order_by('jour', 'numero_seance'))
+            salles = list(Salle.objects.filter(actif=True).select_related('type_salle'))
+            professeurs = list(Professeur.objects.filter(actif=True).select_related(
+                'salle_preferee', 'salle_preferee_matin', 'salle_preferee_apm'
+            ))
+            professeurs_map = {p.id: p for p in professeurs}
+
+            cibles_ids = {g.id for g in groupes_cibles} if groupes_cibles is not None else None
+            occupations_groupes = set()
+            occupations_profs = set()
+            occupations_salles = set()
+            charges_conservees: Dict[int, float] = defaultdict(float)
+            conservees: List[Seance] = []
+
+            toutes_seances_semaine = Seance.objects.filter(semaine=self.semaine).select_related(
+                'creneau', 'salle__type_salle', 'unite__module'
+            ).prefetch_related('seance_groupes__groupe', 'seance_professeurs__professeur')
+            for s in toutes_seances_semaine:
+                if not self._est_conservee(s, cibles_ids):
+                    continue
+                conservees.append(s)
+                # Séance en distanciel / salle TEAM : ne pas bloquer de salle physique.
+                if s.salle_id and s.mode != Seance.MODE_DISTANCE and not (
+                    s.salle and s.salle.type_salle.code == 'TEAM'
+                ):
+                    occupations_salles.add((s.creneau_id, s.salle_id))
+                prof_ids = self._profs_de_seance(s)
+                duree = float(s.creneau.duree_h or DUREE_SEANCE_H)
+                for pid in prof_ids:
+                    occupations_profs.add((s.creneau_id, pid))
+                    charges_conservees[pid] += duree
+                for sg in s.seance_groupes.all():
+                    occupations_groupes.add((s.creneau_id, sg.groupe_id))
+
+            nb_manuelles = sum(
+                1 for s in conservees if (s.origine == Seance.ORIGINE_MANUELLE or s.verrouillee)
+            )
+            resume['seances_manuelles_conservees'] = nb_manuelles
+
+            emplois_fixes, profs_sans_emploi, contrats_profs = charger_emplois_formateurs_semaine(
+                self.semaine, professeurs, creneaux
+            )
+            creneaux_fermes = (
+                donnees.creneaux_fermes if donnees is not None
+                else Donnees._creneaux_fermes(self.semaine, creneaux)
+            )
+
+            erreurs_manuelles = self._valider_seances_fixes(
+                conservees=conservees,
+                professeurs_map=professeurs_map,
+                emplois_fixes=emplois_fixes,
+                profs_sans_emploi=profs_sans_emploi,
+                contrats_profs=contrats_profs,
+                charges_conservees=dict(charges_conservees),
+                groupes_off_semaine=groupes_off_semaine,
+                groupes_jours_off=groupes_jours_off,
+                profs_jours_off=profs_jours_off,
+                creneaux_fermes=creneaux_fermes,
+            )
+            if erreurs_manuelles:
+                msg_err = "Conflit détecté sur séance(s) manuelle(s) : " + " ; ".join(erreurs_manuelles[:4])
+                self._log(Journal.NIVEAU_ERROR, msg_err)
+                for err_line in erreurs_manuelles:
+                    self._log(Journal.NIVEAU_WARNING, err_line)
+                resume.update({
+                    'succes': False,
+                    'duree_totale_s': round(time.time() - debut_execution, 2),
+                    'message': msg_err,
+                })
+                self.tache.statut = TacheGeneration.STATUT_ECHEC
+                self.tache.message = msg_err
+                self.tache.resume = resume
+                self.tache.date_fin = timezone.now()
+                self.tache.save()
+                return {
+                    'succes': False,
+                    'tache_id': self.tache.id,
+                    'message': msg_err,
+                    'diagnostics': erreurs_manuelles,
+                    'resume': resume,
+                }
 
             if not previsions:
-                msg = (
-                    "Aucun module à planifier pour cette semaine. Vérifiez que les "
-                    "filières ont des modules cochés et que ces modules ont des "
-                    "heures par semaine renseignées."
+                self._persister_seances(
+                    ResultatPlacement(succes=True, statut='OPTIMAL'),
+                    groupes_cibles_ids=cibles_ids,
                 )
-                self._log(Journal.NIVEAU_WARNING, msg)
+                if nb_manuelles > 0:
+                    msg = (
+                        f"Toutes les séances prévues sont déjà couvertes ; "
+                        f"{nb_manuelles} séance(s) manuelle(s)/verrouillée(s) conservée(s)."
+                    )
+                else:
+                    msg = (
+                        "Aucun module à planifier pour cette semaine. Vérifiez que les "
+                        "filières ont des modules cochés et que ces modules ont des "
+                        "heures par semaine renseignées."
+                    )
+                self._log(Journal.NIVEAU_INFO if nb_manuelles > 0 else Journal.NIVEAU_WARNING, msg)
                 resume.update({
                     'succes': True,
                     'duree_totale_s': round(time.time() - debut_execution, 2),
@@ -208,6 +457,7 @@ class GenerateurEmploiDuTemps:
                     'tache_id': self.tache.id,
                     'message': msg,
                     'nb_seances': 0,
+                    'seances_manuelles_conservees': nb_manuelles,
                     'resume': resume,
                 }
 
@@ -228,37 +478,6 @@ class GenerateurEmploiDuTemps:
 
             # ─── Phase 3 : modèle CP-SAT & placement ─────────────────────────
             self._log(Journal.NIVEAU_INFO, "Phase 3 : emploi des formateurs, puis stagiaires et salles (CP-SAT).")
-            creneaux = list(Creneau.objects.all().order_by('jour', 'numero_seance'))
-            salles = list(Salle.objects.filter(actif=True).select_related('type_salle'))
-            professeurs = list(Professeur.objects.filter(actif=True).select_related(
-                'salle_preferee', 'salle_preferee_matin', 'salle_preferee_apm'
-            ))
-
-            # Séances conservées : occupation des ressources.  Sont conservées les
-            # séances validées ou verrouillées, et — lors d'une génération ciblée —
-            # les brouillons des groupes qui ne sont pas régénérés.
-            cibles_ids = {g.id for g in groupes_cibles} if groupes_cibles is not None else None
-            occupations_groupes = set()
-            occupations_profs = set()
-            occupations_salles = set()
-            charges_conservees: Dict[int, float] = defaultdict(float)
-            seances_conservees = Seance.objects.filter(semaine=self.semaine).select_related(
-                'creneau'
-            ).prefetch_related('seance_groupes', 'seance_professeurs')
-            for s in seances_conservees:
-                if not self._est_conservee(s, cibles_ids):
-                    continue
-                if s.salle_id:
-                    occupations_salles.add((s.creneau_id, s.salle_id))
-                prof_ids = {sp.professeur_id for sp in s.seance_professeurs.all()}
-                if not prof_ids and s.professeur_id:
-                    prof_ids = {s.professeur_id}
-                duree = float(s.creneau.duree_h or DUREE_SEANCE_H)
-                for pid in prof_ids:
-                    occupations_profs.add((s.creneau_id, pid))
-                    charges_conservees[pid] += duree
-                for sg in s.seance_groupes.all():
-                    occupations_groupes.add((s.creneau_id, sg.groupe_id))
 
             # Indisponibilités : bloquer les créneaux concernés pour les groupes et formateurs
             creneaux_par_j = creneaux_par_jour(creneaux)
@@ -301,6 +520,10 @@ class GenerateurEmploiDuTemps:
                 occupations_profs=occupations_profs,
                 occupations_salles=occupations_salles,
                 charges_conservees=dict(charges_conservees),
+                emplois_fixes=emplois_fixes,
+                profs_sans_emploi=profs_sans_emploi,
+                contrats_profs=contrats_profs,
+                semaine_numero=self.semaine.numero,
             )
             for critere in criteres_par_defaut():
                 modele.ajouter_critere(critere)
@@ -340,6 +563,7 @@ class GenerateurEmploiDuTemps:
                     'succes': False,
                     'tache_id': self.tache.id,
                     'message': resultat.message,
+                    'diagnostics': resultat.avertissements,
                     'temps_resolution_ms': resultat.temps_resolution_ms,
                     'resume': resume,
                 }
@@ -378,6 +602,7 @@ class GenerateurEmploiDuTemps:
                 'tache_id': self.tache.id,
                 'message': resultat.message,
                 'nb_seances': nb_seances_creees,
+                'seances_manuelles_conservees': nb_manuelles,
                 'temps_resolution_ms': resultat.temps_resolution_ms,
                 'score_penalite': resultat.score_penalite,
                 'resume': resume,
@@ -519,6 +744,7 @@ class GenerateurEmploiDuTemps:
             semaine=self.semaine,
             statut=Seance.STATUT_BROUILLON,
             verrouillee=False,
+            origine=Seance.ORIGINE_AUTO,
         )
         if groupes_cibles_ids is not None:
             anciens = anciens.filter(
@@ -547,6 +773,7 @@ class GenerateurEmploiDuTemps:
                 nature=sp.nature,
                 bloc_no=sp.bloc_no,
                 statut=Seance.STATUT_BROUILLON,
+                origine=Seance.ORIGINE_AUTO,
                 verrouillee=False,
                 tache=self.tache,
             )

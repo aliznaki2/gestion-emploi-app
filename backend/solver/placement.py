@@ -70,6 +70,10 @@ class ModelePlacement:
         occupations_salles: Optional[Set[Tuple[int, int]]] = None,
         criteres: Optional[List[object]] = None,
         charges_conservees: Optional[Dict[int, float]] = None,
+        emplois_fixes: Optional[Dict[Tuple[int, int], dict]] = None,
+        profs_sans_emploi: Optional[Set[int]] = None,
+        contrats_profs: Optional[Dict[int, dict]] = None,
+        semaine_numero: Optional[int] = None,
     ):
         self.seances = seances
         self.creneaux = sorted(creneaux, key=lambda c: (c.jour, c.numero_seance))
@@ -79,6 +83,10 @@ class ModelePlacement:
         self.salles_compatibles_map = salles_compatibles_map or {}  # module_id -> [salle_id, ...]
         self.criteres: List[object] = list(criteres or [])
         self.charges_conservees = charges_conservees or {}  # prof_id -> heures déjà conservées
+        self.emplois_fixes = emplois_fixes
+        self.profs_sans_emploi = set(profs_sans_emploi or ())
+        self.contrats_profs = dict(contrats_profs or {})
+        self.semaine_numero = semaine_numero
 
         # Créneaux déjà occupés par des séances conservées (validées / verrouillées)
         self.occupations_groupes = occupations_groupes or set()  # (creneau_id, groupe_id)
@@ -184,6 +192,10 @@ class ModelePlacement:
             occupations_salles=self.occupations_salles,
             charges_conservees=self.charges_conservees,
             poids=poids,
+            emplois_fixes=self.emplois_fixes,
+            profs_sans_emploi=self.profs_sans_emploi,
+            contrats_profs=self.contrats_profs,
+            semaine_numero=self.semaine_numero,
         ).resoudre(temps_max_s=budget * 0.75)
 
         etapes: Dict[str, Any] = {

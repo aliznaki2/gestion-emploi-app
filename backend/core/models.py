@@ -472,9 +472,13 @@ class Creneau(models.Model):
         return 'matin' if self.numero_seance in (1, 2) else 'apm'
 
 
-# ─── 8. Disponibilités des Formateurs ─────────────────────────────────────────
+# ─── 8. Disponibilités (historique) & Emploi Fixe / Contrats Formateurs ───────
 class Disponibilite(models.Model):
-    """Disponibilité d'un professeur sur un créneau donné."""
+    """Disponibilité historique d'un formateur (conservée en lecture seule / migration).
+
+    Décision métier : la planification utilise désormais ``EmploiFormateur``
+    défini par l'administration selon ``ContratFormateur``.
+    """
     ETAT_DISPONIBLE = 'disponible'
     ETAT_BLOQUE = 'bloque'
     ETAT_PREFERE = 'prefere'
@@ -490,14 +494,227 @@ class Disponibilite(models.Model):
     etat = models.CharField(max_length=20, choices=ETAT_CHOICES, default=ETAT_DISPONIBLE)
 
     class Meta:
-        verbose_name = _("Disponibilité Formateur")
-        verbose_name_plural = _("Disponibilités Formateurs")
+        verbose_name = _("Disponibilité Formateur (historique)")
+        verbose_name_plural = _("Disponibilités Formateurs (historique)")
         constraints = [
             models.UniqueConstraint(fields=['professeur', 'creneau'], name='unique_professeur_creneau')
         ]
 
     def __str__(self):
         return f"{self.professeur.nom_complet} @ {self.creneau} : {self.get_etat_display()}"
+
+
+class ContratFormateur(models.Model):
+    """Contrat signé d'un formateur : source de vérité pour ses dates et son volume horaire."""
+    STATUT_ACTIF = 'actif'
+    STATUT_EXPIRE = 'expire'
+    STATUT_SUSPENDU = 'suspendu'
+
+    STATUT_CHOICES = [
+        (STATUT_ACTIF, 'Actif'),
+        (STATUT_EXPIRE, 'Expiré'),
+        (STATUT_SUSPENDU, 'Suspendu'),
+    ]
+
+    professeur = models.ForeignKey(
+        Professeur,
+        on_delete=models.CASCADE,
+        related_name='contrats',
+        verbose_name=_("Formateur"),
+    )
+    etablissement = models.ForeignKey(
+        Etablissement,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='contrats_formateurs',
+        verbose_name=_("Établissement"),
+    )
+    reference = models.CharField(max_length=60, unique=True, verbose_name=_("Référence du contrat"))
+    date_debut = models.DateField(verbose_name=_("Date de début"))
+    date_fin = models.DateField(verbose_name=_("Date de fin"))
+    volume_horaire_hebdo = models.DecimalField(
+        max_digits=4,
+        decimal_places=1,
+        default=30.0,
+        verbose_name=_("Volume horaire hebdomadaire contractuel (h)"),
+    )
+    statut = models.CharField(
+        max_length=20,
+        choices=STATUT_CHOICES,
+        default=STATUT_ACTIF,
+        verbose_name=_("Statut"),
+    )
+    notes = models.TextField(blank=True, default='', verbose_name=_("Notes / Observations"))
+    date_creation = models.DateTimeField(auto_now_add=True, verbose_name=_("Date de création"))
+    date_modification = models.DateTimeField(auto_now=True, verbose_name=_("Dernière modification"))
+
+    class Meta:
+        verbose_name = _("Contrat Formateur")
+        verbose_name_plural = _("Contrats Formateurs")
+        ordering = ['-date_debut', 'reference']
+
+    def __str__(self):
+        return f"{self.reference} — {self.professeur.nom_complet} ({self.get_statut_display()})"
+
+    def clean(self):
+        super().clean()
+        if not self.professeur_id:
+            raise ValidationError("Un formateur est requis pour un contrat.")
+        if not (self.reference or '').strip():
+            raise ValidationError("La référence du contrat est obligatoire.")
+        if not self.date_debut or not self.date_fin:
+            raise ValidationError("Les dates de début et de fin du contrat sont obligatoires.")
+        if self.date_fin < self.date_debut:
+            raise ValidationError("La date de fin du contrat doit être postérieure à la date de début.")
+        vol = float(self.volume_horaire_hebdo or 0)
+        if vol <= 0 or vol > 60:
+            raise ValidationError("Le volume horaire hebdomadaire contractuel doit être compris entre 0,5 et 60 h.")
+
+    def save(self, *args, **kwargs):
+        if not self.etablissement_id and self.professeur_id:
+            self.etablissement_id = self.professeur.etablissement_id
+        super().save(*args, **kwargs)
+
+    def est_valide_pour_semaine(self, semaine=None):
+        """Retourne ``(True, '')`` si le contrat est actif et couvre la semaine, sinon ``(False, motif)``."""
+        if self.statut == self.STATUT_SUSPENDU:
+            return False, f"Contrat {self.reference} suspendu"
+        if self.statut == self.STATUT_EXPIRE:
+            return False, f"Contrat {self.reference} expiré"
+        if semaine is not None and semaine.date_debut:
+            s_deb = semaine.date_debut
+            s_fin = semaine.date_fin or semaine.date_debut
+            if self.date_fin < s_deb:
+                return False, f"Contrat {self.reference} expiré le {self.date_fin.isoformat()}"
+            if self.date_debut > s_fin:
+                return False, f"Contrat {self.reference} non encore démarré (début le {self.date_debut.isoformat()})"
+        return True, ""
+
+
+class EmploiFormateur(models.Model):
+    """Emploi fixe d'un formateur défini par l'administration selon son contrat.
+
+    Donnée d'entrée DURE du solveur CP-SAT :
+    - ``disponible`` : créneau ouvert pour la génération ;
+    - ``cours`` : le formateur est déjà mobilisé sur ce créneau (occupation fixe) ;
+    - ``indisponible`` : congé, formation, réunion ou autre établissement (interdit).
+    """
+    TYPE_COURS = 'cours'
+    TYPE_DISPONIBLE = 'disponible'
+    TYPE_INDISPONIBLE = 'indisponible'
+
+    TYPE_CHOICES = [
+        (TYPE_COURS, 'Cours fixe'),
+        (TYPE_DISPONIBLE, 'Disponible'),
+        (TYPE_INDISPONIBLE, 'Indisponible'),
+    ]
+
+    professeur = models.ForeignKey(
+        Professeur,
+        on_delete=models.CASCADE,
+        related_name='emplois_fixes',
+        verbose_name=_("Formateur"),
+    )
+    contrat = models.ForeignKey(
+        ContratFormateur,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='emplois',
+        verbose_name=_("Contrat associé"),
+    )
+    creneau = models.ForeignKey(
+        Creneau,
+        on_delete=models.CASCADE,
+        related_name='emplois_formateurs',
+        verbose_name=_("Créneau horaire"),
+    )
+    type = models.CharField(
+        max_length=20,
+        choices=TYPE_CHOICES,
+        default=TYPE_DISPONIBLE,
+        verbose_name=_("Type de créneau"),
+    )
+    libelle = models.CharField(
+        max_length=200,
+        blank=True,
+        default='',
+        verbose_name=_("Libellé / Motif"),
+    )
+    date_debut = models.DateField(verbose_name=_("Date de début"))
+    date_fin = models.DateField(verbose_name=_("Date de fin"))
+    actif = models.BooleanField(default=True, verbose_name=_("Actif"))
+    cree_par = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='emplois_formateurs_crees',
+        verbose_name=_("Configuré par"),
+    )
+    date_creation = models.DateTimeField(auto_now_add=True, verbose_name=_("Date de création"))
+    date_modification = models.DateTimeField(auto_now=True, verbose_name=_("Dernière modification"))
+
+    class Meta:
+        verbose_name = _("Emploi Fixe Formateur")
+        verbose_name_plural = _("Emplois Fixes Formateurs")
+        ordering = ['professeur__nom_complet', 'date_debut', 'creneau__jour', 'creneau__numero_seance']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['professeur', 'creneau', 'date_debut', 'date_fin'],
+                condition=models.Q(actif=True),
+                name='unique_emploi_prof_creneau_periode_active',
+            )
+        ]
+
+    @property
+    def motif(self) -> str:
+        return self.libelle
+
+    def __str__(self):
+        return f"{self.professeur.nom_complet} @ {self.creneau} [{self.type}] ({self.date_debut} -> {self.date_fin})"
+
+    def clean(self):
+        super().clean()
+        if not self.professeur_id:
+            raise ValidationError("Un formateur est requis pour l'emploi fixe.")
+        if not self.creneau_id:
+            raise ValidationError("Un créneau horaire est requis pour l'emploi fixe.")
+        if not self.date_debut or not self.date_fin:
+            raise ValidationError("Les dates de début et de fin sont obligatoires.")
+        if self.date_fin < self.date_debut:
+            raise ValidationError("La date de fin doit être postérieure ou égale à la date de début.")
+        if self.type not in (self.TYPE_COURS, self.TYPE_DISPONIBLE, self.TYPE_INDISPONIBLE):
+            raise ValidationError("Type de créneau invalide (attendu : cours, disponible ou indisponible).")
+
+        if self.contrat_id:
+            if self.contrat.professeur_id != self.professeur_id:
+                raise ValidationError("Le contrat sélectionné n'appartient pas à ce formateur.")
+            if self.actif and self.contrat.statut != ContratFormateur.STATUT_ACTIF:
+                raise ValidationError(
+                    f"Le contrat {self.contrat.reference} n'est pas actif ({self.contrat.get_statut_display()})."
+                )
+            if self.date_debut < self.contrat.date_debut or self.date_fin > self.contrat.date_fin:
+                raise ValidationError(
+                    f"La période ({self.date_debut} → {self.date_fin}) dépasse les dates du contrat "
+                    f"{self.contrat.reference} ({self.contrat.date_debut} → {self.contrat.date_fin})."
+                )
+
+        if self.actif:
+            chevauche = EmploiFormateur.objects.filter(
+                professeur_id=self.professeur_id,
+                creneau_id=self.creneau_id,
+                actif=True,
+                date_debut__lte=self.date_fin,
+                date_fin__gte=self.date_debut,
+            )
+            if self.pk:
+                chevauche = chevauche.exclude(pk=self.pk)
+            if chevauche.exists():
+                raise ValidationError(
+                    "Un créneau actif existe déjà pour ce formateur sur une période qui se chevauche."
+                )
 
 
 # ─── 8 bis. Demandes de modification de profil ────────────────────────────────
@@ -958,6 +1175,14 @@ class Seance(models.Model):
         (STATUT_VALIDE, 'Validé'),
     ]
 
+    ORIGINE_AUTO = 'auto'
+    ORIGINE_MANUELLE = 'manuelle'
+
+    ORIGINE_CHOICES = [
+        (ORIGINE_AUTO, 'Générée automatiquement'),
+        (ORIGINE_MANUELLE, 'Placée manuellement'),
+    ]
+
     unite = models.ForeignKey(UniteEnseignement, on_delete=models.CASCADE, related_name='seances')
     semaine = models.ForeignKey(Semaine, on_delete=models.CASCADE, related_name='seances')
     creneau = models.ForeignKey(Creneau, on_delete=models.PROTECT, related_name='seances')
@@ -967,6 +1192,12 @@ class Seance(models.Model):
     nature = models.CharField(max_length=20, choices=NATURE_CHOICES, default=NATURE_BLOC)
     bloc_no = models.PositiveIntegerField(null=True, blank=True, verbose_name=_("Identifiant du Bloc"))
     statut = models.CharField(max_length=20, choices=STATUT_CHOICES, default=STATUT_BROUILLON)
+    origine = models.CharField(
+        max_length=20,
+        choices=ORIGINE_CHOICES,
+        default=ORIGINE_AUTO,
+        verbose_name=_("Origine"),
+    )
     verrouillee = models.BooleanField(default=False, verbose_name=_("Verrouillée (non écrasable par régénération)"))
     tache = models.ForeignKey(TacheGeneration, on_delete=models.SET_NULL, null=True, blank=True, related_name='seances')
     date_creation = models.DateTimeField(auto_now_add=True)
@@ -976,6 +1207,12 @@ class Seance(models.Model):
         verbose_name = _("Séance")
         verbose_name_plural = _("Séances")
         ordering = ['semaine', 'creneau__jour', 'creneau__numero_seance']
+
+    def save(self, *args, **kwargs):
+        # Toute séance d'origine manuelle est obligatoirement verrouillée.
+        if self.origine == self.ORIGINE_MANUELLE:
+            self.verrouillee = True
+        super().save(*args, **kwargs)
 
     def __str__(self):
         salle_str = self.salle.nom if self.salle else "Distanciel"

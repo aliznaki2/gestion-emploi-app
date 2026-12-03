@@ -56,14 +56,14 @@ class UniciteOccupation(Critere):
 
 
 class DisponibiliteProfesseur(Critere):
-    """Interdit les créneaux bloqués d'un formateur."""
+    """Interdit les créneaux indisponibles ou occupés par un cours fixe."""
 
     def __init__(self):
         super().__init__(
             nom='DisponibiliteProfesseur',
             type='dur',
             poids=0,
-            description="Aucune séance sur un créneau bloqué d'un formateur.",
+            description="Aucune séance sur un créneau indisponible, occupé par un cours fixe ou non configuré dans l'emploi formateur.",
         )
 
 

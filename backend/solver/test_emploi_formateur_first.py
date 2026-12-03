@@ -206,3 +206,321 @@ class PipelineIntegrationTest(TestCase):
         )
         self.assertEqual(avant, apres, "les brouillons des autres groupes ont été supprimés")
         self.assertTrue(Seance.objects.filter(semaine=self.semaine, seance_groupes__groupe_id=cible).exists())
+
+
+class EmploiFixeContrainteDureTest(TestCase):
+    """Vérifie le respect strict de EmploiFormateur et ContratFormateur dans le solveur."""
+
+    def setUp(self):
+        from django.core.management import call_command
+        from core.models import Semaine
+        call_command('init_data', verbosity=0)
+        self.semaine = Semaine.objects.get(numero=1)
+
+    def test_creneau_indisponible_et_cours_fixe_jamais_utilises(self):
+        from core.models import Creneau, EmploiFormateur, Professeur, SeanceProfesseur
+        from solver.services import GenerateurEmploiDuTemps
+
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        # On marque Lundi S1/S2 en 'indisponible' et Mardi S1/S2 en 'cours' fixe pour M1001
+        bloques_indispo = set(Creneau.objects.filter(jour=1, numero_seance__in=[1, 2]).values_list('id', flat=True))
+        bloques_cours = set(Creneau.objects.filter(jour=2, numero_seance__in=[1, 2]).values_list('id', flat=True))
+        EmploiFormateur.objects.filter(
+            professeur=prof_alami, creneau_id__in=bloques_indispo
+        ).update(type=EmploiFormateur.TYPE_INDISPONIBLE, libelle='Réunion direction')
+        EmploiFormateur.objects.filter(
+            professeur=prof_alami, creneau_id__in=bloques_cours
+        ).update(type=EmploiFormateur.TYPE_COURS, libelle='Cours fixe externe')
+
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(max_time_seconds=30)
+        self.assertTrue(res['succes'], res.get('message'))
+
+        creneaux_places = set(
+            SeanceProfesseur.objects.filter(semaine=self.semaine, professeur=prof_alami)
+            .values_list('creneau_id', flat=True)
+        )
+        self.assertEqual(creneaux_places & bloques_indispo, set(), "Séance placée sur créneau indisponible")
+        self.assertEqual(creneaux_places & bloques_cours, set(), "Séance placée sur cours fixe déjà occupé")
+
+    def test_formateur_sans_emploi_configure_echoue_explicitement(self):
+        from core.models import EmploiFormateur, Professeur
+        from solver.services import GenerateurEmploiDuTemps
+
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        EmploiFormateur.objects.filter(professeur=prof_alami).delete()
+
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(max_time_seconds=15)
+        self.assertFalse(res['succes'])
+        msg = (res.get('message') or '').lower()
+        self.assertIn('emploi non configuré', msg)
+        self.assertIn(prof_alami.nom_complet.lower(), msg)
+        self.assertIn(f"semaine {self.semaine.numero}", msg)
+
+    def test_semaine_infaisable_identifie_formateur_et_creneau_en_conflit(self):
+        from core.models import EmploiFormateur, Professeur
+        from solver.services import GenerateurEmploiDuTemps
+
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        # M1001 a 2 modules de 5h (4 séances) : on bloque tout sauf Lundi S1 -> infaisable
+        lundi_s1 = EmploiFormateur.objects.filter(
+            professeur=prof_alami, creneau__jour=1, creneau__numero_seance=1
+        ).first()
+        EmploiFormateur.objects.filter(professeur=prof_alami).exclude(pk=lundi_s1.pk).update(
+            type=EmploiFormateur.TYPE_INDISPONIBLE, libelle='Mission externe'
+        )
+
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(max_time_seconds=15)
+        self.assertFalse(res['succes'])
+        msg = res.get('message') or ''
+        self.assertIn(prof_alami.nom_complet, msg)
+        self.assertTrue(
+            'indisponible' in msg.lower() or 'séance' in msg.lower(),
+            f"Diagnostic insuffisant : {msg}",
+        )
+
+    def test_plafond_contrat_inferieur_au_plafond_professeur_applique(self):
+        from core.models import ContratFormateur, Professeur
+        from solver.services import GenerateurEmploiDuTemps
+
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        # Professeur.heures_max_semaine = 30h, mais le contrat limite à 5h (M1001 a 10h à placer)
+        ContratFormateur.objects.filter(professeur=prof_alami).update(volume_horaire_hebdo=5.0)
+
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(max_time_seconds=15)
+        self.assertFalse(res['succes'])
+        self.assertIn('plafond', (res.get('message') or '').lower())
+        self.assertIn(prof_alami.nom_complet, res.get('message') or '')
+
+
+class SeanceManuelleContrainteDureTest(TestCase):
+    """Vérifie la conservation, la déduction d'heures et les conflits des séances manuelles."""
+
+    def setUp(self):
+        from django.core.management import call_command
+        from core.models import Semaine
+        call_command('init_data', verbosity=0)
+        self.semaine = Semaine.objects.get(numero=1)
+
+    def _creer_manuelle(
+        self,
+        unite,
+        creneau,
+        profs,
+        groupes,
+        salle=None,
+        mode='presentiel',
+        nature='simple',
+    ):
+        from core.models import Seance, SeanceGroupe, SeanceProfesseur
+        seance = Seance.objects.create(
+            semaine=self.semaine,
+            unite=unite,
+            creneau=creneau,
+            salle=salle,
+            professeur=profs[0] if profs else None,
+            mode=mode,
+            nature=nature,
+            statut=Seance.STATUT_BROUILLON,
+            origine=Seance.ORIGINE_MANUELLE,
+            verrouillee=True,
+        )
+        for gid in groupes:
+            SeanceGroupe.objects.create(
+                seance=seance,
+                groupe_id=gid,
+                semaine=self.semaine,
+                creneau=creneau,
+            )
+        for p in profs:
+            SeanceProfesseur.objects.create(
+                seance=seance,
+                professeur=p,
+                semaine=self.semaine,
+                creneau=creneau,
+            )
+        return seance
+
+    def test_conservation_deduction_heures_et_non_duplication(self):
+        from core.models import Creneau, Groupe, Module, Passage, Professeur, Salle, Seance, UniteEnseignement
+        from solver.services import GenerateurEmploiDuTemps
+
+        g_dev101 = Groupe.objects.get(code='DEV101')
+        mod_python = Module.objects.get(code='M102')
+        ue_py = UniteEnseignement.objects.filter(module=mod_python, unite_groupes__groupe=g_dev101).first()
+        Passage.objects.get_or_create(
+            unite=ue_py, semaine_debut=1, semaine_fin=8,
+            defaults={'intensite_h': 5.0, 'actif': True},
+        )
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        salle_lab1 = Salle.objects.get(nom='Lab Info 1')
+        jeudi_s1 = Creneau.objects.get(jour=4, numero_seance=1)
+
+        # M102 a 5h/semaine (2 séances de 2.5h). On place 1 séance manuelle (2.5h) Jeudi S1.
+        manuelle = self._creer_manuelle(
+            unite=ue_py,
+            creneau=jeudi_s1,
+            profs=[prof_alami],
+            groupes=[g_dev101.id],
+            salle=salle_lab1,
+        )
+
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(max_time_seconds=30)
+        self.assertTrue(res['succes'], res.get('message'))
+        self.assertEqual(res['seances_manuelles_conservees'], 1)
+
+        # La séance manuelle est conservée exactement à l'identique
+        conservee = Seance.objects.get(pk=manuelle.pk)
+        self.assertEqual(conservee.creneau_id, jeudi_s1.id)
+        self.assertEqual(conservee.salle_id, salle_lab1.id)
+        self.assertEqual(conservee.professeur_id, prof_alami.id)
+        self.assertEqual(conservee.origine, Seance.ORIGINE_MANUELLE)
+        self.assertTrue(conservee.verrouillee)
+
+        # Total M102 pour DEV101 = 2 séances (5h) dont 1 manuelle + 1 auto (pas de duplication !)
+        seances_py = Seance.objects.filter(
+            semaine=self.semaine,
+            unite=ue_py,
+            seance_groupes__groupe=g_dev101,
+        ).distinct()
+        self.assertEqual(seances_py.count(), 2)
+        self.assertEqual(seances_py.filter(origine=Seance.ORIGINE_AUTO).count(), 1)
+        self.assertFalse(
+            seances_py.filter(origine=Seance.ORIGINE_AUTO, creneau=jeudi_s1).exists(),
+            "Aucune séance auto ne doit chevaucher la séance manuelle.",
+        )
+
+    def test_co_enseignement_unite_fusionnee_et_distance_non_bloquant(self):
+        from core.models import Creneau, Groupe, Module, Professeur, Salle, Seance, UniteEnseignement
+        from solver.services import GenerateurEmploiDuTemps
+
+        g_dev101 = Groupe.objects.get(code='DEV101')
+        g_dev102 = Groupe.objects.get(code='DEV102')
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        prof_mansouri = Professeur.objects.get(matricule='M1002')
+        salle_teams = Salle.objects.get(nom='Teams Distanciel')
+        mardi_s2 = Creneau.objects.get(jour=2, numero_seance=2)
+
+        ue_fusion = UniteEnseignement.objects.get(code_fusion='FUSION_DEV101_102_ANG')
+        manuelle = self._creer_manuelle(
+            unite=ue_fusion,
+            creneau=mardi_s2,
+            profs=[prof_alami, prof_mansouri],
+            groupes=[g_dev101.id, g_dev102.id],
+            salle=salle_teams,
+            mode='distance',
+        )
+
+        # Ajoute une autre unité auto le même créneau possible pour ID101 en distanciel aussi
+        # afin de vérifier que la salle Teams (TEAM / distance) ne bloque pas le solveur.
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(max_time_seconds=30)
+        self.assertTrue(res['succes'], res.get('message'))
+
+        # Ni DEV101 ni DEV102 ni M1001 ni M1002 ne doivent avoir une autre séance sur Mardi S2
+        self.assertEqual(
+            Seance.objects.filter(
+                semaine=self.semaine, creneau=mardi_s2, seance_groupes__groupe__in=[g_dev101, g_dev102]
+            ).distinct().count(),
+            1,
+        )
+        self.assertEqual(
+            Seance.objects.filter(
+                semaine=self.semaine, creneau=mardi_s2, seance_professeurs__professeur__in=[prof_alami, prof_mansouri]
+            ).distinct().count(),
+            1,
+        )
+        self.assertTrue(Seance.objects.filter(pk=manuelle.pk).exists())
+
+    def test_volume_manuel_depasse_et_module_hors_prevision_signalent_avertissement(self):
+        from core.models import Creneau, Groupe, Module, Passage, Professeur, Salle, Seance, UniteEnseignement
+        from solver.services import GenerateurEmploiDuTemps
+
+        g_dev101 = Groupe.objects.get(code='DEV101')
+        g_id101 = Groupe.objects.get(code='ID101')
+        mod_python = Module.objects.get(code='M102')
+        mod_web = Module.objects.get(code='M104')
+        ue_py = UniteEnseignement.objects.filter(module=mod_python, unite_groupes__groupe=g_dev101).first()
+        Passage.objects.get_or_create(
+            unite=ue_py, semaine_debut=1, semaine_fin=8,
+            defaults={'intensite_h': 5.0, 'actif': True},
+        )
+        ue_hors = UniteEnseignement.objects.create(
+            module=mod_web,
+            annee_scolaire=self.semaine.annee_scolaire,
+            semestre=None,
+        )
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        prof_tahiri = Professeur.objects.get(matricule='M1005')
+        salle_lab1 = Salle.objects.get(nom='Lab Info 1')
+        salle_lab2 = Salle.objects.get(nom='Lab Info 2')
+
+        # Place 3 séances manuelles (7.5h > 5h prévues pour M102) -> dépassement signalé, pas d'auto ajouté
+        c1 = Creneau.objects.get(jour=1, numero_seance=1)
+        c2 = Creneau.objects.get(jour=1, numero_seance=2)
+        c3 = Creneau.objects.get(jour=2, numero_seance=1)
+        c4 = Creneau.objects.get(jour=3, numero_seance=1)
+        m1 = self._creer_manuelle(ue_py, c1, [prof_alami], [g_dev101.id], salle_lab1)
+        m2 = self._creer_manuelle(ue_py, c2, [prof_alami], [g_dev101.id], salle_lab1)
+        m3 = self._creer_manuelle(ue_py, c3, [prof_alami], [g_dev101.id], salle_lab1)
+        # Plus 1 séance manuelle hors prévisions pour ID101
+        m_hors = self._creer_manuelle(ue_hors, c4, [prof_tahiri], [g_id101.id], salle_lab2)
+
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(max_time_seconds=30)
+        self.assertTrue(res['succes'], res.get('message'))
+        self.assertEqual(res['seances_manuelles_conservees'], 4)
+        avertissements = res['resume'].get('avertissements_manuels', [])
+        self.assertTrue(any('M102' in a and '7.5' in a for a in avertissements), avertissements)
+        self.assertTrue(any('M104' in a and 'hors prévisions' in a.lower() for a in avertissements), avertissements)
+        self.assertEqual(
+            Seance.objects.filter(semaine=self.semaine, unite=ue_py, origine=Seance.ORIGINE_AUTO).count(),
+            0,
+        )
+        for mid in (m1.id, m2.id, m3.id, m_hors.id):
+            self.assertTrue(Seance.objects.filter(pk=mid).exists())
+
+    def test_generation_ciblee_groupe_conserve_manuelles_et_recalcul_autres(self):
+        from core.models import Creneau, Groupe, Module, Professeur, Salle, Seance, UniteEnseignement
+        from solver.services import GenerateurEmploiDuTemps
+
+        g_dev101 = Groupe.objects.get(code='DEV101')
+        mod_python = Module.objects.get(code='M102')
+        ue_py = UniteEnseignement.objects.filter(module=mod_python, unite_groupes__groupe=g_dev101).first()
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        salle_lab1 = Salle.objects.get(nom='Lab Info 1')
+        mercredi_s1 = Creneau.objects.get(jour=3, numero_seance=1)
+
+        manuelle = self._creer_manuelle(ue_py, mercredi_s1, [prof_alami], [g_dev101.id], salle_lab1)
+
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(
+            max_time_seconds=30, groupes_ids=[g_dev101.id]
+        )
+        self.assertTrue(res['succes'], res.get('message'))
+        self.assertTrue(Seance.objects.filter(pk=manuelle.pk, creneau=mercredi_s1).exists())
+        self.assertEqual(res['seances_manuelles_conservees'], 1)
+
+    def test_conflits_retroactifs_sur_seances_manuelles_diagnostiques_sans_suppression(self):
+        from core.models import Creneau, EmploiFormateur, Groupe, Module, Professeur, Salle, Seance, UniteEnseignement
+        from solver.services import GenerateurEmploiDuTemps
+
+        g_dev101 = Groupe.objects.get(code='DEV101')
+        mod_python = Module.objects.get(code='M102')
+        ue_py = UniteEnseignement.objects.filter(module=mod_python, unite_groupes__groupe=g_dev101).first()
+        prof_alami = Professeur.objects.get(matricule='M1001')
+        salle_lab1 = Salle.objects.get(nom='Lab Info 1')
+        lundi_s1 = Creneau.objects.get(jour=1, numero_seance=1)
+
+        manuelle = self._creer_manuelle(ue_py, lundi_s1, [prof_alami], [g_dev101.id], salle_lab1)
+
+        # Rétroactivement, l'administration passe ce créneau en 'indisponible' dans EmploiFormateur
+        EmploiFormateur.objects.filter(professeur=prof_alami, creneau=lundi_s1).update(
+            type=EmploiFormateur.TYPE_INDISPONIBLE, libelle='Stage externe'
+        )
+
+        res = GenerateurEmploiDuTemps(self.semaine.id).executer(max_time_seconds=15)
+        self.assertFalse(res['succes'])
+        self.assertTrue(res.get('diagnostics'), res)
+        diag_text = ' '.join(res['diagnostics']).lower()
+        self.assertIn(prof_alami.nom_complet.lower(), diag_text)
+        # La séance manuelle conflictuelle n'est JAMAIS supprimée par le solveur
+        self.assertTrue(Seance.objects.filter(pk=manuelle.pk).exists())
+
+

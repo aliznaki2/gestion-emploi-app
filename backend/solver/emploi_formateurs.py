@@ -51,6 +51,90 @@ class ResultatEmploiFormateurs:
     temps_ms: int = 0
 
 
+def charger_emplois_formateurs_semaine(semaine, professeurs, creneaux=None):
+    """Charge l'emploi fixe (``EmploiFormateur``) et les contrats (``ContratFormateur``)
+    des formateurs actifs pour une semaine pédagogique donnée.
+
+    Retourne ``(emplois_fixes, profs_sans_emploi, contrats_profs)``.
+    """
+    from core.models import ContratFormateur, EmploiFormateur
+
+    prof_ids = [p.id for p in professeurs]
+    emplois_fixes: Dict[Tuple[int, int], dict] = {}
+    profs_sans_emploi: Set[int] = set()
+    contrats_profs: Dict[int, dict] = {}
+
+    if not prof_ids:
+        return emplois_fixes, profs_sans_emploi, contrats_profs
+
+    contrats_par_prof: Dict[int, list] = defaultdict(list)
+    for contrat in ContratFormateur.objects.filter(professeur_id__in=prof_ids).order_by('-date_debut', '-id'):
+        contrats_par_prof[contrat.professeur_id].append(contrat)
+
+    for prof in professeurs:
+        liste = contrats_par_prof.get(prof.id, [])
+        if not liste:
+            contrats_profs[prof.id] = {
+                'id': None,
+                'reference': None,
+                'volume_horaire_hebdo': None,
+                'statut': 'aucun',
+                'valide': False,
+                'motif_invalide': "Aucun contrat enregistré",
+            }
+            continue
+
+        choisi = None
+        for contrat in liste:
+            ok, _ = contrat.est_valide_pour_semaine(semaine)
+            if ok:
+                choisi = contrat
+                break
+        if choisi is None:
+            choisi = liste[0]
+        ok, motif = choisi.est_valide_pour_semaine(semaine)
+        contrats_profs[prof.id] = {
+            'id': choisi.id,
+            'reference': choisi.reference,
+            'volume_horaire_hebdo': float(choisi.volume_horaire_hebdo),
+            'statut': choisi.statut,
+            'valide': ok,
+            'motif_invalide': motif,
+        }
+
+    s_deb = getattr(semaine, 'date_debut', None)
+    s_fin = getattr(semaine, 'date_fin', None) or s_deb
+
+    qs = EmploiFormateur.objects.filter(
+        professeur_id__in=prof_ids,
+        actif=True,
+    ).select_related('creneau', 'contrat')
+    if s_deb and s_fin:
+        qs = qs.filter(date_debut__lte=s_fin, date_fin__gte=s_deb)
+
+    priorite = {
+        EmploiFormateur.TYPE_INDISPONIBLE: 3,
+        EmploiFormateur.TYPE_COURS: 2,
+        EmploiFormateur.TYPE_DISPONIBLE: 1,
+    }
+    profs_avec_emploi: Set[int] = set()
+    for ef in qs:
+        profs_avec_emploi.add(ef.professeur_id)
+        cle = (ef.professeur_id, ef.creneau_id)
+        existant = emplois_fixes.get(cle)
+        if existant is None or priorite.get(ef.type, 0) >= priorite.get(existant['type'], 0):
+            emplois_fixes[cle] = {
+                'id': ef.id,
+                'type': ef.type,
+                'libelle': ef.libelle or '',
+                'contrat_id': ef.contrat_id,
+                'lie_a_seance': False,
+            }
+
+    profs_sans_emploi = {pid for pid in prof_ids if pid not in profs_avec_emploi}
+    return emplois_fixes, profs_sans_emploi, contrats_profs
+
+
 class EmploiFormateurs:
     """Construit et résout l'emploi des formateurs (CP-SAT)."""
 
@@ -80,6 +164,10 @@ class EmploiFormateurs:
         occupations_salles: Set[Tuple[int, int]],
         charges_conservees: Optional[Dict[int, float]] = None,
         poids: Optional[Poids] = None,
+        emplois_fixes: Optional[Dict[Tuple[int, int], dict]] = None,
+        profs_sans_emploi: Optional[Iterable[int]] = None,
+        contrats_profs: Optional[Dict[int, dict]] = None,
+        semaine_numero: Optional[int] = None,
     ):
         self.seances = list(seances)
         self.creneaux = sorted(creneaux, key=lambda c: (c.jour, c.numero_seance))
@@ -87,11 +175,24 @@ class EmploiFormateurs:
         self.salles = salles
         self.candidats_salles = candidats_salles
         self.disponibilites = disponibilites
-        self.occ_groupes = occupations_groupes
-        self.occ_profs = occupations_profs
-        self.occ_salles = occupations_salles
+        self.occ_groupes = set(occupations_groupes)
+        self.occ_profs = set(occupations_profs)
+        self.occ_salles = set(occupations_salles)
         self.charges_conservees = charges_conservees or {}
         self.poids = poids or Poids()
+        self.emplois_fixes = emplois_fixes
+        self.profs_sans_emploi = set(profs_sans_emploi or ())
+        self.contrats_profs = dict(contrats_profs or {})
+        self.semaine_numero = semaine_numero
+
+        # Contrainte dure : les créneaux marqués 'indisponible' ou déjà occupés par
+        # un 'cours' fixe deviennent des occupations formateur.
+        if self.emplois_fixes is not None:
+            for (pid, cid), entry in self.emplois_fixes.items():
+                if entry.get('type') == 'indisponible':
+                    self.occ_profs.add((cid, pid))
+                elif entry.get('type') == 'cours' and not entry.get('lie_a_seance'):
+                    self.occ_profs.add((cid, pid))
 
         self.creneaux_map = {c.id: c for c in self.creneaux}
         self.par_jour: Dict[int, Dict[int, object]] = defaultdict(dict)
@@ -136,9 +237,47 @@ class EmploiFormateurs:
                 continue
             if (c.id, pid) in self.occ_profs:
                 return False
-            if self.disponibilites.get((pid, c.id)) == 'bloque':
+            if self.emplois_fixes is not None:
+                if pid in self.profs_sans_emploi:
+                    return False
+                contrat_info = self.contrats_profs.get(pid)
+                if contrat_info and contrat_info.get('statut') != 'aucun' and not contrat_info.get('valide', True):
+                    return False
+                entry = self.emplois_fixes.get((pid, c.id))
+                if entry is None:
+                    return False
+                if entry.get('type') == 'indisponible':
+                    return False
+                if entry.get('type') == 'cours' and not entry.get('lie_a_seance'):
+                    return False
+            elif self.disponibilites.get((pid, c.id)) == 'bloque':
                 return False
         return True
+
+    def _libelle_creneau(self, cid: int) -> str:
+        c = self.creneaux_map.get(cid)
+        if c is None:
+            return f"créneau #{cid}"
+        jours = {1: 'Lundi', 2: 'Mardi', 3: 'Mercredi', 4: 'Jeudi', 5: 'Vendredi', 6: 'Samedi'}
+        return f"{jours.get(c.jour, f'J{c.jour}')} S{c.numero_seance}"
+
+    def _plafond_effectif_prof(self, pid: int) -> Tuple[Optional[float], Optional[str]]:
+        """Retourne ``(plafond_heures, ref_contrat)``. Si le contrat prévoit moins
+        d'heures que ``Professeur.heures_max_semaine``, le contrat s'applique."""
+        plafond_prof = getattr(self.professeurs_map[pid], 'heures_max_semaine', None)
+        contrat_info = self.contrats_profs.get(pid) or {}
+        plafond_contrat = contrat_info.get('volume_horaire_hebdo')
+        ref = contrat_info.get('reference')
+
+        val_prof = float(plafond_prof) if plafond_prof else None
+        val_contrat = float(plafond_contrat) if plafond_contrat else None
+        if val_prof is not None and val_contrat is not None:
+            if val_contrat <= val_prof:
+                return val_contrat, ref
+            return val_prof, None
+        if val_contrat is not None:
+            return val_contrat, ref
+        return val_prof, None
 
     def _calculer_autorises(self) -> None:
         for s in self.seances:
@@ -156,28 +295,88 @@ class EmploiFormateurs:
             self.autorises[s2.id] = sorted({b for _, b in valides})
 
     # ─── Diagnostics ──────────────────────────────────────────────────────
+    def _causes_blocage_prof(self, pid: int) -> List[str]:
+        """Détaille les créneaux bloqués par l'emploi fixe pour un formateur."""
+        if self.emplois_fixes is None:
+            return []
+        indispos = []
+        cours = []
+        non_config = 0
+        for c in self.creneaux:
+            entry = self.emplois_fixes.get((pid, c.id))
+            if entry is None:
+                non_config += 1
+            elif entry.get('type') == 'indisponible':
+                motif = f" ({entry['libelle']})" if entry.get('libelle') else ""
+                indispos.append(f"{self._libelle_creneau(c.id)}{motif}")
+            elif entry.get('type') == 'cours' and not entry.get('lie_a_seance'):
+                lib = f" ({entry['libelle']})" if entry.get('libelle') else ""
+                cours.append(f"{self._libelle_creneau(c.id)}{lib}")
+        causes = []
+        if indispos:
+            causes.append("créneaux indisponibles : " + ", ".join(indispos[:6]) + (" …" if len(indispos) > 6 else ""))
+        if cours:
+            causes.append("créneaux occupés par cours fixe : " + ", ".join(cours[:6]) + (" …" if len(cours) > 6 else ""))
+        if non_config:
+            causes.append(f"{non_config} créneau(x) non configuré(s)")
+        return causes
+
     def diagnostiquer(self) -> List[str]:
         """Explications lisibles quand le problème est impossible."""
         messages: List[str] = []
+        sem_txt = f" sur la semaine {self.semaine_numero}" if self.semaine_numero else ""
+
+        if self.emplois_fixes is not None:
+            for pid in sorted(self.seances_par_prof):
+                nom = getattr(self.professeurs_map[pid], 'nom_complet', pid)
+                c_info = self.contrats_profs.get(pid) or {}
+                if pid in self.profs_sans_emploi:
+                    extra = " (aucun contrat actif)" if c_info.get('statut') == 'aucun' else ""
+                    messages.append(
+                        f"emploi non configuré pour le formateur {nom}{sem_txt}{extra}"
+                    )
+                elif c_info and c_info.get('statut') != 'aucun' and not c_info.get('valide', True):
+                    messages.append(
+                        f"{c_info.get('motif_invalide', 'Contrat invalide')} pour le formateur {nom}{sem_txt}"
+                    )
 
         def libelle(s) -> str:
-            return f"{s.module_code} (groupes {list(s.groupe_ids)}, formateurs {list(s.professeur_ids)})"
+            profs_noms = [
+                getattr(self.professeurs_map[p], 'nom_complet', str(p))
+                for p in s.professeur_ids if p in self.professeurs_map
+            ]
+            return f"{s.module_code} (groupes {list(s.groupe_ids)}, formateurs {profs_noms or list(s.professeur_ids)})"
 
         sans = [s for s in self.seances if not self.autorises.get(s.id)]
         if sans:
+            details_profs = []
+            profs_impliques = sorted({pid for s in sans for pid in s.professeur_ids if pid in self.professeurs_map})
+            for pid in profs_impliques[:4]:
+                if pid in self.profs_sans_emploi:
+                    continue
+                causes = self._causes_blocage_prof(pid)
+                if causes:
+                    nom = getattr(self.professeurs_map[pid], 'nom_complet', pid)
+                    details_profs.append(f"{nom} [{'; '.join(causes)}]")
+            suffixe = " — Causes emploi fixe : " + " | ".join(details_profs) if details_profs else ""
             messages.append(
                 "séance(s) sans aucun créneau possible : "
                 + " ; ".join(libelle(s) for s in sans[:6])
                 + (" …" if len(sans) > 6 else "")
+                + suffixe
             )
 
         for pid, sids in self.seances_par_prof.items():
+            if pid in self.profs_sans_emploi:
+                continue
             libres = {cid for sid in sids for cid in self.autorises[sid]}
             if len(sids) > len(libres):
                 nom = getattr(self.professeurs_map[pid], 'nom_complet', pid)
+                causes = self._causes_blocage_prof(pid)
+                detail = f" ({'; '.join(causes)})" if causes else ""
                 messages.append(
                     f"formateur {nom} : {len(sids)} séance(s) à placer pour "
-                    f"{len(libres)} créneau(x) disponible(s)"
+                    f"{len(libres)} créneau(x) disponible(s){detail}"
                 )
         for gid, sids in self.seances_par_groupe.items():
             libres = {cid for sid in sids for cid in self.autorises[sid]}
@@ -194,21 +393,53 @@ class EmploiFormateurs:
         Chaque séance est placée exactement une fois, la charge d'un formateur
         est donc connue avant la résolution : c'est une vérification, pas une
         contrainte du modèle.  Les séances déjà conservées sont déduites.
+        Si le contrat prévoit un volume inférieur à ``heures_max_semaine``,
+        c'est le contrat qui s'applique.
         """
         messages = []
         for pid, sids in self.seances_par_prof.items():
-            plafond_h = getattr(self.professeurs_map[pid], 'heures_max_semaine', None)
+            plafond_h, ref_contrat = self._plafond_effectif_prof(pid)
             if not plafond_h:
                 continue
             reste_h = float(plafond_h) - float(self.charges_conservees.get(pid, 0.0))
             max_seances = max(0, int((reste_h + 1e-9) / DUREE_SEANCE_H))
             if len(sids) > max_seances:
                 nom = getattr(self.professeurs_map[pid], 'nom_complet', pid)
+                source_txt = f" (contrat {ref_contrat} : {float(plafond_h):g} h max)" if ref_contrat else f" ({float(plafond_h):g} h max)"
                 messages.append(
                     f"plafond hebdomadaire dépassé pour {nom} : {len(sids)} séance(s) "
-                    f"demandée(s), {max_seances} possible(s) ({float(plafond_h):g} h max)"
+                    f"demandée(s), {max_seances} possible(s){source_txt}"
                 )
         return messages
+
+    def _diagnostiquer_conflits_combinatoires(self) -> List[str]:
+        """Produit un diagnostic ciblé lorsque CP-SAT échoue malgré des domaines non vides."""
+        indices: List[str] = []
+        for pid, sids in self.seances_par_prof.items():
+            libres = sorted({cid for sid in sids for cid in self.autorises.get(sid, ())})
+            if len(libres) <= len(sids) + 1:
+                nom = getattr(self.professeurs_map[pid], 'nom_complet', pid)
+                slots_txt = ", ".join(self._libelle_creneau(cid) for cid in libres[:6])
+                modules_txt = ", ".join(sorted({self.seance_par_id[sid].module_code for sid in sids}))
+                causes = self._causes_blocage_prof(pid)
+                extra = f" ; {'; '.join(causes)}" if causes else ""
+                indices.append(
+                    f"formateur {nom} contraint sur {len(libres)} créneau(x) [{slots_txt}] "
+                    f"pour {len(sids)} séance(s) [{modules_txt}]{extra}"
+                )
+        return indices
+
+    def _avertissements_contrats(self) -> List[str]:
+        """Signale les formateurs sollicités qui n'ont pas de contrat actif rattaché."""
+        if self.emplois_fixes is None:
+            return []
+        alertes: List[str] = []
+        for pid in sorted(self.seances_par_prof):
+            c_info = self.contrats_profs.get(pid)
+            if c_info and c_info.get('statut') == 'aucun':
+                nom = getattr(self.professeurs_map[pid], 'nom_complet', pid)
+                alertes.append(f"Formateur {nom} sans contrat actif associé.")
+        return alertes
 
     # ─── Modèle ───────────────────────────────────────────────────────────
     def _occ(self, ids: Iterable[int], cid: int):
@@ -340,7 +571,9 @@ class EmploiFormateurs:
         return termes
 
     def _bonus_preferences(self) -> list:
-        """Créneaux « préférés » des formateurs (coût négatif, jamais bloquant)."""
+        """Créneaux « préférés » (inactif lorsque l'emploi fixe est la source de vérité)."""
+        if self.emplois_fixes is not None:
+            return []
         termes = []
         for pid, sids in self.seances_par_prof.items():
             for c in self.creneaux:
@@ -395,12 +628,16 @@ class EmploiFormateurs:
         if diagnostics and (
             any(not self.autorises.get(s.id) for s in self.seances)
             or any(d.startswith('plafond hebdomadaire') for d in diagnostics)
+            or any(d.startswith('emploi non configuré') for d in diagnostics)
+            or any(d.startswith('Contrat ') for d in diagnostics)
+            or any('séance(s) à placer pour' in d for d in diagnostics)
         ):
             return ResultatEmploiFormateurs(
                 succes=False,
                 statut='INFEASIBLE',
                 message="Emploi des formateurs impossible : " + "; ".join(diagnostics[:5]),
                 diagnostics=diagnostics,
+                avertissements=diagnostics,
                 temps_ms=int((time.time() - debut) * 1000),
             )
 
@@ -420,6 +657,8 @@ class EmploiFormateurs:
 
         if statut_a not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             ms = int((time.time() - debut) * 1000)
+            if not diagnostics:
+                diagnostics = self._diagnostiquer_conflits_combinatoires()
             if statut_a == cp_model.UNKNOWN:
                 message = f"Délai de {budget_a:.0f}s dépassé pendant l'emploi des formateurs."
             else:
@@ -429,7 +668,7 @@ class EmploiFormateurs:
                 )
             return ResultatEmploiFormateurs(
                 succes=False, statut=nom_a, message=message,
-                diagnostics=diagnostics, temps_ms=ms,
+                diagnostics=diagnostics, avertissements=diagnostics, temps_ms=ms,
             )
 
         creneau_a = self._extraire(solveur)
@@ -465,7 +704,7 @@ class EmploiFormateurs:
             objectif_stagiaires=g_val,
             borne=borne_a,
             diagnostics=diagnostics,
-            avertissements=self._avertissements_efm(creneau_final),
+            avertissements=self._avertissements_contrats() + self._avertissements_efm(creneau_final),
             temps_ms=int((time.time() - debut) * 1000),
         )
 

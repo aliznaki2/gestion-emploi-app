@@ -16,7 +16,8 @@ from django.db import transaction
 from core.models import (
     Utilisateur, Secteur, Filiere, Groupe, TypeSalle, Salle,
     Module, AnneeScolaire, Semestre, Semaine, Professeur,
-    Creneau, Disponibilite, UniteEnseignement, UniteGroupe,
+    Creneau, Disponibilite, ContratFormateur, EmploiFormateur,
+    UniteEnseignement, UniteGroupe,
     VolumeHoraire, UniteProfesseur, Passage
 )
 
@@ -190,6 +191,45 @@ class Command(BaseCommand):
                     creneau=c,
                     defaults={'etat': Disponibilite.ETAT_BLOQUE}
                 )
+
+            # Contrats et Emplois Fixes Formateurs (source de vérité pour le solveur)
+            tous_creneaux = list(Creneau.objects.all())
+            samedi_ids = {c.id for c in samedi_creneaux}
+            vendredi_apm_ids = {c.id for c in vendredi_apm}
+            for mat, p_obj in profs_dict.items():
+                contrat, _ = ContratFormateur.objects.get_or_create(
+                    reference=f"CTR-{mat}-2025",
+                    defaults={
+                        'professeur': p_obj,
+                        'date_debut': annee.date_debut,
+                        'date_fin': annee.date_fin,
+                        'volume_horaire_hebdo': p_obj.heures_max_semaine,
+                        'statut': ContratFormateur.STATUT_ACTIF,
+                        'notes': "Contrat initial d'exercice OFPPT",
+                    },
+                )
+                for c in tous_creneaux:
+                    if mat == "M1004" and c.id in samedi_ids:
+                        type_c = EmploiFormateur.TYPE_INDISPONIBLE
+                        lib = "Vacataire indisponible le samedi"
+                    elif mat == "M1003" and c.id in vendredi_apm_ids:
+                        type_c = EmploiFormateur.TYPE_INDISPONIBLE
+                        lib = "Indisponible vendredi après-midi"
+                    else:
+                        type_c = EmploiFormateur.TYPE_DISPONIBLE
+                        lib = ""
+                    EmploiFormateur.objects.get_or_create(
+                        professeur=p_obj,
+                        creneau=c,
+                        date_debut=annee.date_debut,
+                        date_fin=annee.date_fin,
+                        actif=True,
+                        defaults={
+                            'contrat': contrat,
+                            'type': type_c,
+                            'libelle': lib,
+                        },
+                    )
 
             self.stdout.write(self.style.SUCCESS("[OK] Formateurs et contraintes de disponibilite initialises."))
 

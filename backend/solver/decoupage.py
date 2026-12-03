@@ -117,9 +117,9 @@ class DecoupeurSeances:
                 heures_a_traiter -= self.DUREE_BLOC
 
             # Séance simple résiduelle de 2.5h — strictement réservée aux modules
-            # qui autorisent les séances de 2,5 h. Un module décoché ne doit
-            # jamais produire de séance isolée de 2,5 h (y compris pour l'EFM).
-            if autorise_2_5 and heures_a_traiter >= self.DUREE_SEANCE:
+            # qui autorisent les séances de 2,5 h, sauf reliquat issu d'une
+            # séance manuelle/verrouillée déjà déduite du volume hebdomadaire.
+            if (autorise_2_5 or getattr(prev, 'autoriser_reliquat_2_5', False)) and heures_a_traiter >= self.DUREE_SEANCE:
                 mode, profs = mode_et_profs()
                 self._seance_counter += 1
                 s_simple = SeanceAPlacer(

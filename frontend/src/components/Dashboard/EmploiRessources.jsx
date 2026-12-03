@@ -91,13 +91,21 @@ export function EmploiParRessource({
     if (!liste) return <td key={`${ligne}_${slot.jour}_${slot.seance}`} className="vide" />
     const s = liste[0]
     const conflit = liste.length > 1
+    const estManuelle = liste.some((x) => x.origine === 'manuelle')
+    const estVerrouillee = liste.some((x) => x.verrouillee)
     let contenu
     if (ligne === 0) {
       contenu = [...new Set(liste.flatMap((x) => (x.groupes || []).map((g) => formatGroupe(g.groupe_code))))].join(' / ')
     } else if (ligne === 1) {
       contenu = (
         <span style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
-          {s.nature === 'examen' && <span className="efm-badge">EFM</span>}
+          {(s.nature === 'examen' || estManuelle || estVerrouillee) && (
+            <span style={{ display: 'inline-flex', gap: 3, flexWrap: 'wrap' }}>
+              {s.nature === 'examen' && <span className="efm-badge">EFM</span>}
+              {estManuelle && <span className="manual-badge">Manuelle</span>}
+              {!estManuelle && estVerrouillee && <span className="lock-badge">Verrouillée</span>}
+            </span>
+          )}
           <span>{s.module_intitule || s.module_code}</span>
         </span>
       )
@@ -107,7 +115,7 @@ export function EmploiParRessource({
     return (
       <td
         key={`${ligne}_${slot.jour}_${slot.seance}`}
-        className={`${ligne === 1 ? 'module ' : ''}cell-clickable`}
+        className={`${ligne === 1 ? 'module ' : ''}${estManuelle || estVerrouillee ? 'cell-manuelle ' : ''}cell-clickable`}
         style={conflit ? { outline: '2px solid #dc2626', outlineOffset: -2 } : undefined}
         onClick={() => onSelectSeance && onSelectSeance(s)}
         title={
@@ -115,6 +123,7 @@ export function EmploiParRessource({
           ` | Groupes: ${(s.groupes || []).map((g) => g.groupe_code).join(', ') || '—'}` +
           ` | Formateur: ${(s.professeurs || []).map((p) => p.prof_nom).join(', ') || '—'}` +
           ` | Salle: ${libelleSalle(s)}` +
+          (estManuelle ? ' | [Manuelle · Verrouillée]' : estVerrouillee ? ' | [Verrouillée]' : '') +
           (conflit ? ' | ⚠ CONFLIT : plusieurs séances sur ce créneau' : '')
         }
       >

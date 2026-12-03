@@ -226,10 +226,20 @@ class Donnees:
         return float(self.params.passage_intensite_defaut_h)
 
     def plafond_professeur(self, professeur: Professeur) -> float:
-        return float(
+        base = float(
             professeur.heures_max_semaine
             or self.params.plafond_professeur_defaut_h
         )
+        from core.models import ContratFormateur
+        contrats = ContratFormateur.objects.filter(
+            professeur_id=professeur.id,
+            statut=ContratFormateur.STATUT_ACTIF,
+        ).order_by('-date_debut', '-id')
+        for contrat in contrats:
+            ok, _ = contrat.est_valide_pour_semaine(self.semaine)
+            if ok and contrat.volume_horaire_hebdo:
+                return min(base, float(contrat.volume_horaire_hebdo))
+        return base
 
     def types_salle(self, unite: UniteEnseignement) -> List[str]:
         return self.types_salle_module.get(unite.module_id, ['SC'])

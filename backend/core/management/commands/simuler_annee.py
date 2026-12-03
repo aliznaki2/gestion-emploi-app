@@ -34,8 +34,10 @@ from django.utils import timezone
 from core.models import (
     AffectationEnseignement,
     AnneeScolaire,
+    ContratFormateur,
     DemandeModificationProfil,
     Disponibilite,
+    EmploiFormateur,
     Filiere,
     Groupe,
     Indisponibilite,
@@ -933,6 +935,44 @@ class Command(BaseCommand):
                     ))
 
         Disponibilite.objects.bulk_create(lignes, ignore_conflicts=True)
+
+        # Synchronisation avec les Contrats et Emplois Fixes (source de vérité)
+        EmploiFormateur.objects.all().delete()
+        ContratFormateur.objects.all().delete()
+        dispos_map = {(d.professeur_id, d.creneau_id): d.etat for d in lignes}
+        emplois_fixes = []
+        for prof in profs:
+            contrat = ContratFormateur.objects.create(
+                professeur=prof,
+                etablissement=prof.etablissement,
+                reference=f"CTR-{prof.matricule}-{annee.date_debut.year}",
+                date_debut=annee.date_debut,
+                date_fin=annee.date_fin,
+                volume_horaire_hebdo=prof.heures_max_semaine or 30.0,
+                statut=ContratFormateur.STATUT_ACTIF,
+                notes="Contrat simulé",
+            )
+            for creneau in creneaux:
+                etat = dispos_map.get((prof.id, creneau.id))
+                if etat == Disponibilite.ETAT_BLOQUE:
+                    type_c = EmploiFormateur.TYPE_INDISPONIBLE
+                    lib = "Indisponible (simulation)"
+                else:
+                    type_c = EmploiFormateur.TYPE_DISPONIBLE
+                    lib = "Préféré" if etat == Disponibilite.ETAT_PREFERE else ""
+                emplois_fixes.append(
+                    EmploiFormateur(
+                        professeur=prof,
+                        contrat=contrat,
+                        creneau=creneau,
+                        type=type_c,
+                        libelle=lib,
+                        date_debut=annee.date_debut,
+                        date_fin=annee.date_fin,
+                        actif=True,
+                    )
+                )
+        EmploiFormateur.objects.bulk_create(emplois_fixes, ignore_conflicts=True)
 
     def _remplir_indisponibilites(self, annee, affectations):
         Indisponibilite.objects.all().delete()

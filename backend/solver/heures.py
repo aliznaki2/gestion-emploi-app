@@ -38,6 +38,7 @@ class UnitePrevision:
     efm_simple: bool = False
     professeur_sync_ids: List[int] = field(default_factory=list)
     frac_sync: float = 0.0
+    autoriser_reliquat_2_5: bool = False
 
 
 class CalculateurHeures:
@@ -52,6 +53,7 @@ class CalculateurHeures:
     def __init__(self, semaine: Semaine, total_semaines_semestre: int = 16):
         self.semaine = semaine
         self.total_semaines = total_semaines_semestre
+        self.avertissements_volumes: List[str] = []
 
     @staticmethod
     def round_to_5(val: float) -> float:
@@ -99,7 +101,8 @@ class CalculateurHeures:
 
     def calculer(self, groupes_cibles: Optional[List[Groupe]] = None,
                  groupes_off_semaine: Optional[set] = None,
-                 profs_jours_off: Optional[Dict[int, set]] = None) -> List[UnitePrevision]:
+                 profs_jours_off: Optional[Dict[int, set]] = None,
+                 deduire_deja_planifie: bool = True) -> List[UnitePrevision]:
         """Calcule les prévisions à partir des paramètres de l'interface admin.
 
         Pour chaque groupe, les unités planifiées sont celles qui lui sont
@@ -147,14 +150,24 @@ class CalculateurHeures:
                     return numero
             return None
 
-        # Heures déjà planifiées et conservées pour la semaine.
+        # Heures déjà planifiées et conservées pour la semaine (manuelles, verrouillées ou validées).
+        self.avertissements_volumes = []
         heures_planifiees_unite: Dict[int, float] = defaultdict(float)
-        for seance in Seance.objects.filter(semaine=self.semaine).select_related('creneau'):
-            if not (seance.verrouillee or seance.statut == Seance.STATUT_VALIDE):
+        heures_planifiees_couple: Dict[tuple, float] = defaultdict(float)
+        for seance in Seance.objects.filter(semaine=self.semaine).select_related(
+            'creneau', 'unite__module'
+        ).prefetch_related('seance_groupes'):
+            if not (
+                seance.verrouillee
+                or seance.origine == Seance.ORIGINE_MANUELLE
+                or seance.statut == Seance.STATUT_VALIDE
+            ):
                 continue
-            heures_planifiees_unite[seance.unite_id] += float(
-                seance.creneau.duree_h or self.DUREE_CRENEAU
-            )
+            duree = float(seance.creneau.duree_h or self.DUREE_CRENEAU)
+            heures_planifiees_unite[seance.unite_id] += duree
+            if seance.unite_id and seance.unite.module_id:
+                for sg in seance.seance_groupes.all():
+                    heures_planifiees_couple[(seance.unite.module_id, sg.groupe_id)] += duree
 
         # Volume déjà consommé par chaque unité lors des semaines précédentes.
         # Sans cela, le volume restant serait « réétalé » sur les semaines
@@ -245,7 +258,27 @@ class CalculateurHeures:
                 lignes[ue.id]['groupe_ids'].add(groupe.id)
 
         previsions: List[UnitePrevision] = []
+        unites_traitees = set()
+
+        def _verifier_volume_manuel(unite_obj, grp_ids, heures_prevues_unite: float) -> float:
+            if not deduire_deja_planifie:
+                return 0.0
+            mod_obj = unite_obj.module
+            deja = heures_planifiees_unite.get(unite_obj.id, 0.0)
+            if deja <= 0 and grp_ids:
+                deja = max(
+                    (heures_planifiees_couple.get((mod_obj.id, gid), 0.0) for gid in grp_ids),
+                    default=0.0,
+                )
+            if deja > heures_prevues_unite + 1e-6:
+                self.avertissements_volumes.append(
+                    f"Volume manuel/verrouillé ({deja:g} h) supérieur au volume hebdomadaire "
+                    f"prévu ({heures_prevues_unite:g} h) pour {mod_obj.code}."
+                )
+            return deja
+
         for unite_id, info in lignes.items():
+            unites_traitees.add(unite_id)
             module = info['module']
             ue = info['unite']
             groupe_ids = sorted(info['groupe_ids'])
@@ -272,17 +305,21 @@ class CalculateurHeures:
                     # passage plutôt que de perdre ces heures définitivement.
                     derniere = max(passages, key=lambda p: p.semaine_fin)
                     if num_semaine <= derniere.semaine_fin:
+                        _verifier_volume_manuel(ue, groupe_ids, 0.0)
                         continue          # avant le passage : rien à planifier
                     if unite_id in unites_avec_efm:
+                        _verifier_volume_manuel(ue, groupe_ids, 0.0)
                         continue          # l'EFM de fin de module a déjà eu lieu
                     reste_h = self._heures_restantes(ue, unite_id, heures_consommees_unite)
                     if reste_h is None or reste_h <= 0:
+                        _verifier_volume_manuel(ue, groupe_ids, 0.0)
                         continue
                     actif = derniere
                 est_passage = True
                 heures = float(actif.intensite_h or 0.0)
 
             if heures <= 0:
+                _verifier_volume_manuel(ue, groupe_ids, 0.0)
                 continue
             if getattr(module, 'peut_avoir_seance_2_5', False):
                 heures = self.round_to_creneau(heures)
@@ -300,7 +337,8 @@ class CalculateurHeures:
                 )
                 heures = min(heures, self.plafond_multiple_de_5(reste))
 
-            heures -= heures_planifiees_unite.get(unite_id, 0.0)
+            deja_planifie = _verifier_volume_manuel(ue, groupe_ids, heures)
+            heures -= deja_planifie
             if heures <= 0:
                 continue
 
@@ -374,8 +412,18 @@ class CalculateurHeures:
                     efm_simple=False,
                     professeur_sync_ids=prof_sync_ids,
                     frac_sync=frac_sync,
+                    autoriser_reliquat_2_5=(deja_planifie > 0),
                 )
             )
+
+        if deduire_deja_planifie:
+            for uid, val in heures_planifiees_unite.items():
+                if uid not in unites_traitees and val > 0:
+                    ue_hors = UniteEnseignement.objects.filter(pk=uid).select_related('module').first()
+                    code = ue_hors.module.code if (ue_hors and ue_hors.module) else f"UE#{uid}"
+                    self.avertissements_volumes.append(
+                        f"Volume manuel/verrouillé ({val:g} h) sur une unité hors prévisions de la semaine ({code})."
+                    )
 
         return previsions
 

@@ -1304,14 +1304,72 @@ def secteur_detail(request, pk):
     return _error('Méthode non autorisée.', 405)
 
 
+# ─── Helpers Permissions Compat ───────────────────────────────────────────────
+def _utilisateur_authentifie(request):
+    """Résout l'utilisateur authentifié (force_authenticate DRF, Session ou JWT Bearer)."""
+    user = getattr(request, '_force_auth_user', None)
+    if user and getattr(user, 'is_authenticated', False):
+        return user
+    user = getattr(request, 'user', None)
+    if user and getattr(user, 'is_authenticated', False):
+        return user
+    try:
+        from rest_framework_simplejwt.authentication import JWTAuthentication
+        auth = JWTAuthentication().authenticate(request)
+        if auth:
+            return auth[0]
+    except Exception:
+        pass
+    return None
+
+
+def _est_admin_ou_super(user) -> bool:
+    return bool(user and (user.is_admin_role() or user.is_super_admin()))
+
+
+def _verifier_permission_lecture_ecriture(request):
+    """Retourne ``(user, error_response)``.
+
+    - Authentification obligatoire (401 sinon).
+    - Écriture réservée aux administrateurs / super admins (403 pour formateur/stagiaire).
+    - Lecture autorisée aux admins, super admins et formateurs (sur leurs propres données).
+    """
+    user = _utilisateur_authentifie(request)
+    if user is None:
+        return None, _error('Authentification requise.', 401)
+    if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        if _est_admin_ou_super(user) or user.is_professeur_role():
+            return user, None
+        return user, _error("Accès interdit pour ce rôle.", 403)
+    if not _est_admin_ou_super(user):
+        return user, _error(
+            "Action réservée à l'administration : un formateur ne peut pas modifier ces données.",
+            403,
+        )
+    return user, None
+
+
 # ─── Indisponibilités / Congés ────────────────────────────────────────────────
 @csrf_exempt
 def indisponibilites_collection(request):
+    user, err_resp = _verifier_permission_lecture_ecriture(request)
+    if err_resp is not None:
+        return err_resp
+
     if request.method == 'GET':
         qs = Indisponibilite.objects.select_related('groupe', 'professeur', 'semaine').all().order_by('-date_creation')
+        if user.is_professeur_role():
+            qs = qs.filter(professeur__utilisateur=user)
         type_cible = request.GET.get('type_cible')
         if type_cible:
             qs = qs.filter(type_cible=type_cible)
+        prof_id = _int_or_none(request.GET.get('professeur') or request.GET.get('professeur_id'))
+        if prof_id:
+            if user.is_professeur_role():
+                prof_user = getattr(user, 'professeur', None)
+                if not prof_user or prof_user.id != prof_id:
+                    return _error("Accès interdit aux données d'un autre formateur.", 403)
+            qs = qs.filter(professeur_id=prof_id)
         return JsonResponse([_indisponibilite_data(i) for i in qs], safe=False)
 
     if request.method != 'POST':
@@ -1399,11 +1457,18 @@ def indisponibilites_collection(request):
 
 @csrf_exempt
 def indisponibilite_detail(request, pk):
+    user, err_resp = _verifier_permission_lecture_ecriture(request)
+    if err_resp is not None:
+        return err_resp
+
     ind = _get_or_none(Indisponibilite, pk)
     if not ind:
         return _error('Indisponibilité introuvable.', 404)
 
     if request.method == 'GET':
+        if user.is_professeur_role():
+            if not ind.professeur_id or ind.professeur.utilisateur_id != user.id:
+                return _error("Accès interdit.", 403)
         return JsonResponse(_indisponibilite_data(ind))
 
     if request.method in ('PUT', 'PATCH'):
@@ -1483,14 +1548,23 @@ def _disponibilites_prof(prof_id):
 def disponibilites_collection(request):
     """GET/POST/PUT /api/disponibilites
 
-    GET  ?professeur=<id>  — disponibilités d'un formateur.
-    POST {professeur_id, creneau_id, etat} — met à jour un créneau.
-    PUT  {professeur_id, disponibilites: [{creneau_id, etat}, ...]}
-         — remplace l'ensemble des disponibilités du formateur.
+    GET  ?professeur=<id>  — disponibilités historiques (admin, ou formateur sur ses propres données).
+    POST / PUT             — réservé à l'administration uniquement.
     """
+    user, err_resp = _verifier_permission_lecture_ecriture(request)
+    if err_resp is not None:
+        return err_resp
+
     if request.method == 'GET':
         prof_id = _int_or_none(request.GET.get('professeur')
                                or request.GET.get('professeur_id'))
+        if user.is_professeur_role():
+            prof_user = getattr(user, 'professeur', None)
+            if not prof_user:
+                return JsonResponse([], safe=False)
+            if prof_id and prof_id != prof_user.id:
+                return _error("Accès interdit aux disponibilités d'un autre formateur.", 403)
+            return _disponibilites_prof(prof_user.id)
         if prof_id:
             return _disponibilites_prof(prof_id)
         qs = Disponibilite.objects.select_related('professeur', 'creneau').all()
@@ -1549,11 +1623,17 @@ def disponibilites_collection(request):
 
 @csrf_exempt
 def disponibilite_detail(request, pk):
+    user, err_resp = _verifier_permission_lecture_ecriture(request)
+    if err_resp is not None:
+        return err_resp
+
     dispo = Disponibilite.objects.select_related('creneau', 'professeur').filter(pk=pk).first()
     if not dispo:
         return _error('Disponibilité introuvable.', 404)
 
     if request.method == 'GET':
+        if user.is_professeur_role() and dispo.professeur.utilisateur_id != user.id:
+            return _error("Accès interdit.", 403)
         return JsonResponse(_disponibilite_data(dispo))
 
     if request.method in ('PUT', 'PATCH'):
@@ -1774,6 +1854,7 @@ def get_emploi_du_temps_compat(request, semaine_id):
             'nature': s.nature,
             'bloc_no': s.bloc_no,
             'statut': s.statut,
+            'origine': s.origine,
             'verrouillee': s.verrouillee,
             'jour': s.creneau.jour,
             'numero_seance': s.creneau.numero_seance,
@@ -1812,16 +1893,44 @@ def get_emploi_du_temps_compat(request, semaine_id):
 
 def get_stats_compat(request, semaine_id):
     """GET /api/stats/<semaine_id>"""
+    from solver.heures import CalculateurHeures
+    from solver.indisponibilites import resoudre_indisponibilites
+
     total = Seance.objects.filter(semaine_id=semaine_id).count()
     brouillon = Seance.objects.filter(semaine_id=semaine_id, statut='brouillon').count()
     valide = Seance.objects.filter(semaine_id=semaine_id, statut='valide').count()
     groupes_actifs = SeanceGroupe.objects.filter(semaine_id=semaine_id).values('groupe_id').distinct().count()
+
+    heures_prevues_par_groupe = {}
+    groupes_indisponibles = []
+    semaine = Semaine.objects.filter(pk=semaine_id).select_related('semestre', 'annee_scolaire').first()
+    if semaine is not None:
+        try:
+            g_off, _g_jours_off, p_jours_off = resoudre_indisponibilites(semaine)
+            groupes_indisponibles = sorted(g_off)
+            previsions = CalculateurHeures(semaine).calculer(
+                groupes_off_semaine=g_off,
+                profs_jours_off=p_jours_off,
+                deduire_deja_planifie=False,
+            )
+            cumul = {}
+            for prev in previsions:
+                h = float(prev.heures_prevues or 0.0)
+                for gid in prev.groupe_ids:
+                    cumul[gid] = cumul.get(gid, 0.0) + h
+            heures_prevues_par_groupe = {str(gid): round(val, 2) for gid, val in cumul.items()}
+        except Exception:
+            heures_prevues_par_groupe = {}
 
     return JsonResponse({
         'total': total,
         'brouillon': brouillon,
         'valide': valide,
         'groupes_actifs': groupes_actifs,
+        'objectif_min_h': CalculateurHeures.OBJECTIF_MIN_HEURES,
+        'objectif_max_h': CalculateurHeures.OBJECTIF_MAX_HEURES,
+        'heures_prevues_par_groupe': heures_prevues_par_groupe,
+        'groupes_indisponibles': groupes_indisponibles,
     })
 
 
@@ -1867,7 +1976,10 @@ def valider_semaine_compat(request, semaine_id):
 @csrf_exempt
 def vider_semaine_compat(request, semaine_id):
     """POST /api/vider-semaine/<semaine_id>"""
-    nb, _ = Seance.objects.filter(semaine_id=semaine_id, verrouillee=False).delete()
+    nb, _ = Seance.objects.filter(
+        semaine_id=semaine_id,
+        verrouillee=False,
+    ).exclude(origine=Seance.ORIGINE_MANUELLE).delete()
     return JsonResponse({
         'succes': True,
         'success': True,
@@ -1886,7 +1998,7 @@ def vider_annee_compat(request, annee_id=None):
     if request.method != 'POST':
         return _error('Méthode non autorisée. Utilisez POST.', 405)
 
-    qs = Seance.objects.filter(verrouillee=False)
+    qs = Seance.objects.filter(verrouillee=False).exclude(origine=Seance.ORIGINE_MANUELLE)
 
     annee = None
     if annee_id:

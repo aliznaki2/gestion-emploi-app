@@ -1,3 +1,4 @@
+
 """
 Sérialiseurs Django REST Framework pour l'application OFPPT.
 """
@@ -7,7 +8,8 @@ from django.contrib.auth import authenticate
 from core.models import (
     Utilisateur, Secteur, Filiere, Groupe, TypeSalle, Salle,
     Module, AnneeScolaire, Semestre, Semaine, Professeur,
-    Creneau, Disponibilite, UniteEnseignement, VolumeHoraire,
+    Creneau, Disponibilite, ContratFormateur, EmploiFormateur,
+    UniteEnseignement, VolumeHoraire,
     Passage, TacheGeneration, Journal, Seance, SeanceGroupe,
     SeanceProfesseur
 )
@@ -159,6 +161,90 @@ class DisponibiliteSerializer(serializers.ModelSerializer):
         fields = ['id', 'professeur', 'creneau', 'creneau_details', 'etat']
 
 
+class ContratFormateurSerializer(serializers.ModelSerializer):
+    professeur_nom = serializers.ReadOnlyField(source='professeur.nom_complet')
+    professeur_matricule = serializers.ReadOnlyField(source='professeur.matricule')
+    statut_libelle = serializers.CharField(source='get_statut_display', read_only=True)
+    est_expire = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ContratFormateur
+        fields = [
+            'id', 'professeur', 'professeur_nom', 'professeur_matricule',
+            'etablissement', 'reference', 'date_debut', 'date_fin',
+            'volume_horaire_hebdo', 'statut', 'statut_libelle', 'est_expire',
+            'notes', 'date_creation', 'date_modification',
+        ]
+        read_only_fields = ['id', 'date_creation', 'date_modification']
+
+    def get_est_expire(self, obj):
+        from datetime import date
+        return obj.statut == ContratFormateur.STATUT_EXPIRE or (
+            bool(obj.date_fin) and obj.date_fin < date.today()
+        )
+
+    def validate(self, attrs):
+        date_debut = attrs.get('date_debut', getattr(self.instance, 'date_debut', None))
+        date_fin = attrs.get('date_fin', getattr(self.instance, 'date_fin', None))
+        volume = attrs.get('volume_horaire_hebdo', getattr(self.instance, 'volume_horaire_hebdo', 30))
+        if date_debut and date_fin and date_fin < date_debut:
+            raise serializers.ValidationError({
+                'date_fin': "La date de fin du contrat doit être postérieure à la date de début."
+            })
+        if volume is not None and (float(volume) <= 0 or float(volume) > 60):
+            raise serializers.ValidationError({
+                'volume_horaire_hebdo': "Le volume horaire hebdomadaire doit être compris entre 0,5 et 60 h."
+            })
+        return attrs
+
+
+class EmploiFormateurSerializer(serializers.ModelSerializer):
+    professeur_nom = serializers.ReadOnlyField(source='professeur.nom_complet')
+    contrat_reference = serializers.ReadOnlyField(source='contrat.reference')
+    contrat_statut = serializers.ReadOnlyField(source='contrat.statut')
+    contrat_date_debut = serializers.ReadOnlyField(source='contrat.date_debut')
+    contrat_date_fin = serializers.ReadOnlyField(source='contrat.date_fin')
+    contrat_volume_horaire = serializers.ReadOnlyField(source='contrat.volume_horaire_hebdo')
+    creneau_details = CreneauSerializer(source='creneau', read_only=True)
+    jour = serializers.ReadOnlyField(source='creneau.jour')
+    numero_seance = serializers.ReadOnlyField(source='creneau.numero_seance')
+    heure_debut = serializers.SerializerMethodField()
+    heure_fin = serializers.SerializerMethodField()
+    type_libelle = serializers.CharField(source='get_type_display', read_only=True)
+    motif = serializers.CharField(source='libelle', required=False, allow_blank=True)
+    cree_par_nom = serializers.ReadOnlyField(source='cree_par.username')
+
+    class Meta:
+        model = EmploiFormateur
+        fields = [
+            'id', 'professeur', 'professeur_nom', 'contrat', 'contrat_reference',
+            'contrat_statut', 'contrat_date_debut', 'contrat_date_fin',
+            'contrat_volume_horaire', 'creneau', 'creneau_details', 'jour',
+            'numero_seance', 'heure_debut', 'heure_fin', 'type', 'type_libelle',
+            'libelle', 'motif', 'date_debut', 'date_fin', 'actif',
+            'cree_par', 'cree_par_nom', 'date_creation', 'date_modification',
+        ]
+        read_only_fields = ['id', 'cree_par', 'date_creation', 'date_modification']
+
+    def get_heure_debut(self, obj):
+        return obj.creneau.heure_debut.strftime('%H:%M') if obj.creneau_id else None
+
+    def get_heure_fin(self, obj):
+        return obj.creneau.heure_fin.strftime('%H:%M') if obj.creneau_id else None
+
+    def validate(self, attrs):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        instance = self.instance or EmploiFormateur()
+        for champ in ('professeur', 'contrat', 'creneau', 'type', 'libelle', 'date_debut', 'date_fin', 'actif'):
+            if champ in attrs:
+                setattr(instance, champ, attrs[champ])
+        try:
+            instance.clean()
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({'detail': exc.messages[0] if exc.messages else str(exc)})
+        return attrs
+
+
 # ─── Unités Pédagogiques & Volumes ───────────────────────────────────────────
 class VolumeHoraireSerializer(serializers.ModelSerializer):
     heures_restantes = serializers.ReadOnlyField()
@@ -245,6 +331,7 @@ class SeanceSerializer(serializers.ModelSerializer):
     salle_nom = serializers.ReadOnlyField(source='salle.nom')
     professeur_nom = serializers.ReadOnlyField(source='professeur.nom_complet')
     creneau_details = CreneauSerializer(source='creneau', read_only=True)
+    origine_libelle = serializers.CharField(source='get_origine_display', read_only=True)
     groupes = serializers.SerializerMethodField()
     professeurs = serializers.SerializerMethodField()
 
@@ -254,8 +341,8 @@ class SeanceSerializer(serializers.ModelSerializer):
             'id', 'unite', 'module_code', 'module_intitule', 'module_type',
             'semaine', 'creneau', 'creneau_details', 'salle', 'salle_nom',
             'professeur', 'professeur_nom', 'mode', 'nature', 'bloc_no',
-            'statut', 'verrouillee', 'tache', 'date_creation', 'date_modification',
-            'groupes', 'professeurs'
+            'statut', 'origine', 'origine_libelle', 'verrouillee', 'tache',
+            'date_creation', 'date_modification', 'groupes', 'professeurs'
         ]
 
     def get_groupes(self, obj):

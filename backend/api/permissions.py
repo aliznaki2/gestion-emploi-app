@@ -15,6 +15,38 @@ class EstAdmin(permissions.BasePermission):
         )
 
 
+class EstAdminOuSuperAdmin(permissions.BasePermission):
+    """Accès réservé aux rôles admin et super_admin."""
+    def has_permission(self, request, view):
+        return bool(
+            request.user and
+            request.user.is_authenticated and
+            (request.user.is_admin_role() or request.user.is_super_admin())
+        )
+
+
+class EstAdminOuLecturePropre(permissions.BasePermission):
+    """Écriture réservée à l'admin/super_admin ; lecture limitée aux propres données pour un formateur."""
+    def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated):
+            return False
+        if user.is_admin_role() or user.is_super_admin():
+            return True
+        if request.method in permissions.SAFE_METHODS and user.is_professeur_role():
+            return True
+        return False
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        if user.is_admin_role() or user.is_super_admin():
+            return True
+        if request.method in permissions.SAFE_METHODS and user.is_professeur_role():
+            prof = getattr(obj, 'professeur', None)
+            return bool(prof and prof.utilisateur_id == user.id)
+        return False
+
+
 class EstProfesseur(permissions.BasePermission):
     """Accès réservé aux formateurs."""
     def has_permission(self, request, view):
@@ -58,18 +90,18 @@ class SeancePermission(permissions.BasePermission):
 
         # Seul l'administrateur peut créer, modifier ou supprimer des séances
         if request.method not in permissions.SAFE_METHODS:
-            return request.user.is_admin_role()
+            return request.user.is_admin_role() or request.user.is_super_admin()
 
         return True
 
     def has_object_permission(self, request, view, obj):
         # Modifications réservées aux admins
         if request.method not in permissions.SAFE_METHODS:
-            return request.user.is_admin_role()
+            return request.user.is_admin_role() or request.user.is_super_admin()
 
         # Lecture
         user = request.user
-        if user.is_admin_role():
+        if user.is_admin_role() or user.is_super_admin():
             return True
 
         # Les professeurs et stagiaires ne peuvent voir QUE les séances validées
