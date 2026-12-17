@@ -122,7 +122,15 @@ class ModelePlacement:
             trou_formateur=trou_prof,
             trou_groupe=trou_groupe,
             journee_10h=self.poids('JourneeDixHeures', base.journee_10h),
+            surcharge=self.poids('SurchargeJournee', base.surcharge),
+            jour_vide=self.poids('JourVide', base.jour_vide),
+            depassement_hebdo=self.poids('ChargeProfesseur', base.depassement_hebdo),
+            preference=base.preference,
+            efm_par_jour=base.efm_par_jour,
             salle_preferee=self.poids('PreferenceSalle', base.salle_preferee),
+            stabilite_formateur=base.stabilite_formateur,
+            stabilite_groupe=base.stabilite_groupe,
+            bloc_salles_differentes=base.bloc_salles_differentes,
         )
 
     # ─── Candidats ────────────────────────────────────────────────────────────

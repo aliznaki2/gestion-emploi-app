@@ -382,6 +382,9 @@ class SeanceViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         """POST /api/seances — création manuelle d'une séance."""
         donnees, groupe_ids, prof_ids = self._normaliser(request.data)
+        # Toute séance créée par l'API est une séance manuelle : le solveur la
+        # conserve telle quelle lors des régénérations.
+        donnees['origine'] = Seance.ORIGINE_MANUEL
 
         if not donnees.get('semaine'):
             return Response(
@@ -438,6 +441,9 @@ class SeanceViewSet(viewsets.ModelViewSet):
         instance = self.get_object()
 
         donnees, groupe_ids, prof_ids = self._normaliser(request.data)
+        # Une séance retouchée à la main devient manuelle et reste conservée
+        # lors des générations suivantes.
+        donnees['origine'] = Seance.ORIGINE_MANUEL
 
         nouv_semaine_id = donnees.get('semaine', instance.semaine_id)
         nouv_creneau_id = donnees.get('creneau', instance.creneau_id)

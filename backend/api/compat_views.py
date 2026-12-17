@@ -9,6 +9,7 @@ modules, filières et secteurs.
 import json
 import re
 import unicodedata
+from collections import defaultdict
 from datetime import date as _date_cls
 
 from django.db import IntegrityError, transaction
@@ -166,6 +167,34 @@ def _get_or_none(model, pk):
         return model.objects.filter(pk=pk).first()
     except (TypeError, ValueError):
         return None
+
+
+def _ecriture_admin_autorisee(request) -> bool:
+    """Écritures admin-only.
+
+    Le frontend de compatibilité n'envoie pas de JWT : une requête anonyme est
+    donc acceptée pour ne pas casser l'existant.  En revanche, dès qu'un
+    utilisateur authentifié (formateur, stagiaire...) tente une écriture, elle
+    est refusée sauf s'il est admin / super admin.
+    """
+    user = getattr(request, 'user', None)
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return True
+    role = getattr(user, 'role', None)
+    return bool(
+        getattr(user, 'is_superuser', False)
+        or role in ('admin', 'super_admin')
+    )
+
+
+def _refuser_si_non_admin(request):
+    if _ecriture_admin_autorisee(request):
+        return None
+    return _error(
+        "Action réservée à l'administration.",
+        403,
+        details=['Seul un administrateur peut modifier ces données.'],
+    )
 
 
 # ─── Sérialisation ────────────────────────────────────────────────────────────
@@ -526,6 +555,8 @@ def _indisponibilite_data(i):
         'groupe_code': i.groupe.code if i.groupe else None,
         'professeur_id': i.professeur_id,
         'professeur_nom': i.professeur.nom_complet if i.professeur else None,
+        'salle_id': i.salle_id,
+        'salle_nom': i.salle.nom if i.salle else None,
         'type_periode': i.type_periode,
         'type_periode_libelle': i.get_type_periode_display(),
         'semaine_id': i.semaine_id,
@@ -534,6 +565,7 @@ def _indisponibilite_data(i):
         'date_debut': i.date_debut.isoformat() if i.date_debut else None,
         'date_fin': i.date_fin.isoformat() if i.date_fin else None,
         'motif': i.motif,
+        'contrat_reference': getattr(i, 'contrat_reference', '') or '',
         'actif': i.actif,
         'date_creation': i.date_creation.isoformat() if i.date_creation else None,
     }
@@ -1308,23 +1340,37 @@ def secteur_detail(request, pk):
 @csrf_exempt
 def indisponibilites_collection(request):
     if request.method == 'GET':
-        qs = Indisponibilite.objects.select_related('groupe', 'professeur', 'semaine').all().order_by('-date_creation')
+        qs = Indisponibilite.objects.select_related(
+            'groupe', 'professeur', 'salle', 'semaine'
+        ).all().order_by('-date_creation')
         type_cible = request.GET.get('type_cible')
         if type_cible:
             qs = qs.filter(type_cible=type_cible)
+        prof_id = _int_or_none(request.GET.get('professeur') or request.GET.get('professeur_id'))
+        if prof_id:
+            qs = qs.filter(professeur_id=prof_id)
+        salle_id = _int_or_none(request.GET.get('salle') or request.GET.get('salle_id'))
+        if salle_id:
+            qs = qs.filter(salle_id=salle_id)
         return JsonResponse([_indisponibilite_data(i) for i in qs], safe=False)
 
     if request.method != 'POST':
         return _error('Méthode non autorisée.', 405)
 
+    refus = _refuser_si_non_admin(request)
+    if refus:
+        return refus
+
     data = _body(request)
     type_cible = str(_value(data, 'type_cible', default='groupe')).strip()
     type_periode = str(_value(data, 'type_periode', default='jour')).strip()
     motif = str(_value(data, 'motif', default='')).strip()
+    contrat_reference = str(data.get('contrat_reference') or '').strip()
     actif = _bool(data.get('actif'), True)
 
     groupe = None
     professeur = None
+    salle = None
     if type_cible == 'groupe':
         gid = _value(data, 'groupe', 'groupe_id')
         if gid:
@@ -1337,6 +1383,13 @@ def indisponibilites_collection(request):
             professeur = _get_or_none(Professeur, pid)
             if not professeur:
                 return _error('Formateur introuvable.', 404)
+    elif type_cible == 'salle':
+        rid = _value(data, 'salle', 'salle_id')
+        if not rid:
+            return _error('Salle requise pour une indisponibilité de salle.')
+        salle = _get_or_none(Salle, rid)
+        if not salle:
+            return _error('Salle introuvable.', 404)
 
     semaine = None
     jour = None
@@ -1381,17 +1434,20 @@ def indisponibilites_collection(request):
     if type_cible == 'tous':
         groupe = None
         professeur = None
+        salle = None
 
     ind = Indisponibilite.objects.create(
         type_cible=type_cible,
         groupe=groupe,
         professeur=professeur,
+        salle=salle,
         type_periode=type_periode,
         semaine=semaine,
         jour=jour,
         date_debut=date_debut,
         date_fin=date_fin,
         motif=motif,
+        contrat_reference=contrat_reference,
         actif=actif,
     )
     return JsonResponse(_indisponibilite_data(ind), status=201)
@@ -1406,6 +1462,10 @@ def indisponibilite_detail(request, pk):
     if request.method == 'GET':
         return JsonResponse(_indisponibilite_data(ind))
 
+    refus = _refuser_si_non_admin(request)
+    if refus:
+        return refus
+
     if request.method in ('PUT', 'PATCH'):
         data = _body(request)
         if 'type_cible' in data and data['type_cible']:
@@ -1414,6 +1474,8 @@ def indisponibilite_detail(request, pk):
             ind.type_periode = str(data['type_periode']).strip()
         if 'motif' in data:
             ind.motif = str(data['motif'] or '').strip()
+        if 'contrat_reference' in data:
+            ind.contrat_reference = str(data.get('contrat_reference') or '').strip()
         if 'actif' in data:
             ind.actif = _bool(data.get('actif'), ind.actif)
 
@@ -1424,6 +1486,14 @@ def indisponibilite_detail(request, pk):
         if 'professeur_id' in data or 'professeur' in data:
             pid = _value(data, 'professeur', 'professeur_id')
             ind.professeur = _get_or_none(Professeur, pid) if pid else None
+        if 'salle_id' in data or 'salle' in data:
+            rid = _value(data, 'salle', 'salle_id')
+            if rid:
+                ind.salle = _get_or_none(Salle, rid)
+                if not ind.salle:
+                    return _error('Salle introuvable.', 404)
+            else:
+                ind.salle = None
 
         if 'semaine_id' in data or 'semaine' in data:
             sid = _value(data, 'semaine', 'semaine_id')
@@ -1441,10 +1511,18 @@ def indisponibilite_detail(request, pk):
         if ind.type_cible == 'tous':
             ind.groupe = None
             ind.professeur = None
+            ind.salle = None
         elif ind.type_cible == 'groupe':
             ind.professeur = None
+            ind.salle = None
         elif ind.type_cible == 'professeur':
             ind.groupe = None
+            ind.salle = None
+        elif ind.type_cible == 'salle':
+            ind.groupe = None
+            ind.professeur = None
+            if not ind.salle_id:
+                return _error('Salle requise pour une indisponibilité de salle.')
 
         ind.save()
         return JsonResponse(_indisponibilite_data(ind))
@@ -1467,6 +1545,7 @@ def _disponibilite_data(d):
         'professeur_id': d.professeur_id,
         'creneau_id': d.creneau_id,
         'etat': d.etat,
+        'contrat_reference': getattr(d, 'contrat_reference', '') or '',
         'jour': d.creneau.jour,
         'numero_seance': d.creneau.numero_seance,
         'heure_debut': d.creneau.heure_debut.strftime('%H:%M'),
@@ -1499,6 +1578,10 @@ def disponibilites_collection(request):
     if request.method not in ('POST', 'PUT'):
         return _error('Méthode non autorisée.', 405)
 
+    refus = _refuser_si_non_admin(request)
+    if refus:
+        return refus
+
     data = _body(request)
     prof = _get_or_none(Professeur, _value(data, 'professeur_id', 'professeur'))
     if not prof:
@@ -1509,6 +1592,7 @@ def disponibilites_collection(request):
     if isinstance(raw, list):
         creneaux_valides = set(Creneau.objects.values_list('id', flat=True))
         entrees = []
+        contrat_defaut = str(data.get('contrat_reference') or '').strip()
         for item in raw:
             if not isinstance(item, dict):
                 continue
@@ -1516,8 +1600,12 @@ def disponibilites_collection(request):
             etat = str(item.get('etat') or Disponibilite.ETAT_DISPONIBLE).strip().lower()
             if etat not in ETATS_DISPONIBILITE:
                 etat = Disponibilite.ETAT_DISPONIBLE
+            contrat = str(item.get('contrat_reference') or contrat_defaut).strip()
             if creneau_id in creneaux_valides and etat != Disponibilite.ETAT_DISPONIBLE:
-                entrees.append(Disponibilite(professeur=prof, creneau_id=creneau_id, etat=etat))
+                entrees.append(Disponibilite(
+                    professeur=prof, creneau_id=creneau_id, etat=etat,
+                    contrat_reference=contrat,
+                ))
 
         with transaction.atomic():
             Disponibilite.objects.filter(professeur=prof).delete()
@@ -1541,8 +1629,10 @@ def disponibilites_collection(request):
             'etat': Disponibilite.ETAT_DISPONIBLE,
         })
 
+    contrat = str(data.get('contrat_reference') or '').strip()
     dispo, created = Disponibilite.objects.update_or_create(
-        professeur=prof, creneau=creneau, defaults={'etat': etat}
+        professeur=prof, creneau=creneau,
+        defaults={'etat': etat, 'contrat_reference': contrat},
     )
     return JsonResponse(_disponibilite_data(dispo), status=201 if created else 200)
 
@@ -1556,13 +1646,21 @@ def disponibilite_detail(request, pk):
     if request.method == 'GET':
         return JsonResponse(_disponibilite_data(dispo))
 
+    refus = _refuser_si_non_admin(request)
+    if refus:
+        return refus
+
     if request.method in ('PUT', 'PATCH'):
         data = _body(request)
         etat = str(data.get('etat') or dispo.etat).strip().lower()
         if etat not in ETATS_DISPONIBILITE:
             return _error('État de disponibilité invalide.')
         dispo.etat = etat
-        dispo.save(update_fields=['etat'])
+        champs = ['etat']
+        if 'contrat_reference' in data:
+            dispo.contrat_reference = str(data.get('contrat_reference') or '').strip()
+            champs.append('contrat_reference')
+        dispo.save(update_fields=champs)
         return JsonResponse(_disponibilite_data(dispo))
 
     if request.method == 'DELETE':
@@ -1775,6 +1873,7 @@ def get_emploi_du_temps_compat(request, semaine_id):
             'bloc_no': s.bloc_no,
             'statut': s.statut,
             'verrouillee': s.verrouillee,
+            'origine': getattr(s, 'origine', 'auto'),
             'jour': s.creneau.jour,
             'numero_seance': s.creneau.numero_seance,
             'periode': s.creneau.periode,
@@ -1810,6 +1909,87 @@ def get_emploi_du_temps_compat(request, semaine_id):
     return JsonResponse(data, safe=False)
 
 
+def _stats_par_groupe(semaine_id):
+    """Statistiques de la semaine pour chaque groupe ayant au moins une séance.
+
+    Retourne pour chaque groupe : heures de la semaine, nombre de séances,
+    trous (créneaux vides entre deux séances d'une même journée), jours
+    occupés, journées de 10 h et modules suivis.
+    """
+    seances = Seance.objects.filter(semaine_id=semaine_id).select_related(
+        'creneau', 'unite__module'
+    ).prefetch_related('seance_groupes__groupe__filiere')
+
+    groupes = {}
+    for s in seances:
+        duree = float(s.creneau.duree_h or 2.5)
+        module = s.unite.module
+        for sg in s.seance_groupes.all():
+            g = sg.groupe
+            entree = groupes.get(g.id)
+            if entree is None:
+                entree = {
+                    'groupe_id': g.id,
+                    'groupe_code': g.code,
+                    'filiere_code': g.filiere.code if g.filiere_id else '',
+                    'annee_etude': g.annee_etude,
+                    'heures_semaine': 0.0,
+                    'nb_seances': 0,
+                    'nb_jours': 0,
+                    'nb_trous': 0,
+                    'nb_journees_10h': 0,
+                    '_creneaux': defaultdict(list),
+                    '_heures_par_jour': defaultdict(float),
+                    '_modules': {},
+                    '_jours': set(),
+                }
+                groupes[g.id] = entree
+            entree['heures_semaine'] += duree
+            entree['nb_seances'] += 1
+            entree['_creneaux'][s.creneau.jour].append(s.creneau.numero_seance)
+            entree['_heures_par_jour'][s.creneau.jour] += duree
+            entree['_jours'].add(s.creneau.jour)
+            mod_stats = entree['_modules'].get(module.id)
+            if mod_stats is None:
+                mod_stats = {
+                    'module_id': module.id,
+                    'module_code': module.code,
+                    'module_intitule': module.intitule,
+                    'heures': 0.0,
+                }
+                entree['_modules'][module.id] = mod_stats
+            mod_stats['heures'] += duree
+
+    resultat = []
+    for entree in groupes.values():
+        creneaux = entree.pop('_creneaux')
+        heures_par_jour = entree.pop('_heures_par_jour')
+        modules = sorted(
+            entree.pop('_modules').values(),
+            key=lambda m: m['module_code'],
+        )
+        for m in modules:
+            m['heures'] = round(m['heures'], 2)
+        jours = sorted(entree.pop('_jours'))
+        trous = 0
+        for numeros in creneaux.values():
+            uniques = sorted(set(numeros))
+            if len(uniques) >= 2:
+                trous += (uniques[-1] - uniques[0] + 1) - len(uniques)
+        entree['nb_jours'] = len(jours)
+        entree['jours'] = jours
+        entree['nb_trous'] = trous
+        entree['nb_journees_10h'] = sum(
+            1 for heures in heures_par_jour.values() if heures >= 10.0 - 1e-6
+        )
+        entree['heures_semaine'] = round(entree['heures_semaine'], 2)
+        entree['modules'] = modules
+        entree['nb_modules'] = len(modules)
+        resultat.append(entree)
+    resultat.sort(key=lambda e: e['groupe_code'])
+    return resultat
+
+
 def get_stats_compat(request, semaine_id):
     """GET /api/stats/<semaine_id>"""
     total = Seance.objects.filter(semaine_id=semaine_id).count()
@@ -1822,7 +2002,15 @@ def get_stats_compat(request, semaine_id):
         'brouillon': brouillon,
         'valide': valide,
         'groupes_actifs': groupes_actifs,
+        'par_groupe': _stats_par_groupe(semaine_id),
     })
+
+
+def get_stats_groupes_compat(request, semaine_id):
+    """GET /api/stats-groupes/<semaine_id> — statistiques détaillées par groupe."""
+    if not Semaine.objects.filter(pk=semaine_id).exists():
+        return _error('Semaine introuvable.', 404)
+    return JsonResponse(_stats_par_groupe(semaine_id), safe=False)
 
 
 @csrf_exempt

@@ -68,14 +68,21 @@ class DisponibiliteProfesseur(Critere):
 
 
 class ChargeProfesseur(Critere):
-    """Respecte le plafond hebdomadaire de chaque formateur."""
+    """Pénalise faiblement le dépassement du plafond hebdomadaire (35 h).
 
-    def __init__(self):
+    Contrainte souple : un dépassement est autorisé par le solveur mais
+    signalé en avertissement dans le résumé de génération.
+    """
+
+    def __init__(self, poids: int = 5):
         super().__init__(
             nom='ChargeProfesseur',
-            type='dur',
-            poids=0,
-            description="La charge d'un formateur ne dépasse pas son maximum hebdomadaire.",
+            type='souple',
+            poids=poids,
+            description=(
+                "Un formateur peut dépasser son maximum hebdomadaire ; le "
+                "dépassement est pénalisé faiblement et signalé."
+            ),
         )
 
 
@@ -111,14 +118,17 @@ class HeuresCreuses(Critere):
 
 
 class JourneeDixHeures(Critere):
-    """Pénalise les journées de 10 h (4 séances) pour un groupe."""
+    """Pénalise faiblement les journées de 10 h (4 séances) pour un groupe."""
 
-    def __init__(self, poids: int = 40):
+    def __init__(self, poids: int = 10):
         super().__init__(
             nom='JourneeDixHeures',
             type='souple',
             poids=poids,
-            description="Évite de remplir les quatre séances d'une même journée.",
+            description=(
+                "Évite de préférence de remplir les quatre séances d'une même "
+                "journée ; contrainte souple à poids faible."
+            ),
         )
 
 

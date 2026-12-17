@@ -16,7 +16,7 @@ from django.utils import timezone
 from core.models import (
     Semaine, TacheGeneration, Journal, Seance,
     SeanceGroupe, SeanceProfesseur, Creneau, Salle,
-    Professeur, Disponibilite, Module, Groupe, Utilisateur, UniteGroupe
+    Professeur, Disponibilite, Module, Groupe, Utilisateur, UniteGroupe,
 )
 from .heures import CalculateurHeures
 from .decoupage import DecoupeurSeances
@@ -68,9 +68,12 @@ class GenerateurEmploiDuTemps:
 
     @staticmethod
     def _est_conservee(seance: Seance, cibles_ids) -> bool:
-        """Une séance est conservée si elle est validée, verrouillée, ou si c'est le
-        brouillon d'un groupe qui n'est pas régénéré (génération ciblée)."""
+        """Une séance est conservée si elle est validée, verrouillée, saisie
+        manuellement, ou si c'est le brouillon d'un groupe qui n'est pas
+        régénéré (génération ciblée)."""
         if seance.verrouillee or seance.statut == Seance.STATUT_VALIDE:
+            return True
+        if getattr(seance, 'origine', None) == Seance.ORIGINE_MANUEL:
             return True
         if cibles_ids is None:
             return False
@@ -144,7 +147,7 @@ class GenerateurEmploiDuTemps:
                 self._log(Journal.NIVEAU_INFO, f"{len(groupes_cibles)} groupe(s) ciblé(s) pour la génération.")
 
             # Indisponibilités (congés / jours libres) de la semaine
-            groupes_off_semaine, groupes_jours_off, profs_jours_off = resoudre_indisponibilites(self.semaine)
+            groupes_off_semaine, groupes_jours_off, profs_jours_off, salles_jours_off = resoudre_indisponibilites(self.semaine)
             if groupes_off_semaine:
                 self._log(
                     Journal.NIVEAU_INFO,
@@ -153,6 +156,7 @@ class GenerateurEmploiDuTemps:
 
             if groupes_cibles is not None:
                 groupes_cibles = [g for g in groupes_cibles if g.id not in groupes_off_semaine]
+            cibles_ids = {g.id for g in groupes_cibles} if groupes_cibles is not None else None
 
             # ─── Phase 0 : calendrier des passages ────────────────────────────
             self._log(Journal.NIVEAU_INFO, "Phase 0 : calendrier de passage de tous les modules.")
@@ -185,6 +189,60 @@ class GenerateurEmploiDuTemps:
             )
 
             resume['phase1'] = self._resume_phase1(previsions, donnees)
+
+            avertissements_manuels: List[str] = []
+
+            # Séances conservées : occupation des ressources.  Sont conservées les
+            # séances validées, verrouillées ou saisies manuellement, et — lors
+            # d'une génération ciblée — les brouillons des groupes qui ne sont
+            # pas régénérés.
+            occupations_groupes = set()
+            occupations_profs = set()
+            occupations_salles = set()
+            charges_conservees: Dict[int, float] = defaultdict(float)
+            seances_conservees = Seance.objects.filter(semaine=self.semaine).select_related(
+                'creneau', 'unite__module'
+            ).prefetch_related('seance_groupes', 'seance_professeurs')
+            for s in seances_conservees:
+                if not self._est_conservee(s, cibles_ids):
+                    continue
+                if s.salle_id:
+                    occupations_salles.add((s.creneau_id, s.salle_id))
+                    if (
+                        getattr(s, 'origine', None) == Seance.ORIGINE_MANUEL
+                        and s.creneau.jour in salles_jours_off.get(s.salle_id, set())
+                    ):
+                        avertissements_manuels.append(
+                            f"Séance manuelle #{s.id} ({s.unite.module.code}) placée un jour "
+                            f"d'indisponibilité de la salle (jour {s.creneau.jour})."
+                        )
+                prof_ids = {sp.professeur_id for sp in s.seance_professeurs.all()}
+                if not prof_ids and s.professeur_id:
+                    prof_ids = {s.professeur_id}
+                duree = float(s.creneau.duree_h or DUREE_SEANCE_H)
+                for pid in prof_ids:
+                    occupations_profs.add((s.creneau_id, pid))
+                    charges_conservees[pid] += duree
+                    if getattr(s, 'origine', None) == Seance.ORIGINE_MANUEL:
+                        # Une séance manuelle est conservée même si elle tombe
+                        # sur un jour d'indisponibilité : on émet un avertissement.
+                        if s.creneau.jour in profs_jours_off.get(pid, set()):
+                            avertissements_manuels.append(
+                                f"Séance manuelle #{s.id} ({s.unite.module.code}) placée un jour "
+                                f"d'indisponibilité du formateur (jour {s.creneau.jour})."
+                            )
+                for sg in s.seance_groupes.all():
+                    occupations_groupes.add((s.creneau_id, sg.groupe_id))
+                    if getattr(s, 'origine', None) == Seance.ORIGINE_MANUEL:
+                        gid = sg.groupe_id
+                        if (
+                            gid in groupes_off_semaine
+                            or s.creneau.jour in groupes_jours_off.get(gid, set())
+                        ):
+                            avertissements_manuels.append(
+                                f"Séance manuelle #{s.id} ({s.unite.module.code}) placée un jour "
+                                f"d'indisponibilité du groupe (jour {s.creneau.jour})."
+                            )
 
             if not previsions:
                 msg = (
@@ -234,32 +292,6 @@ class GenerateurEmploiDuTemps:
                 'salle_preferee', 'salle_preferee_matin', 'salle_preferee_apm'
             ))
 
-            # Séances conservées : occupation des ressources.  Sont conservées les
-            # séances validées ou verrouillées, et — lors d'une génération ciblée —
-            # les brouillons des groupes qui ne sont pas régénérés.
-            cibles_ids = {g.id for g in groupes_cibles} if groupes_cibles is not None else None
-            occupations_groupes = set()
-            occupations_profs = set()
-            occupations_salles = set()
-            charges_conservees: Dict[int, float] = defaultdict(float)
-            seances_conservees = Seance.objects.filter(semaine=self.semaine).select_related(
-                'creneau'
-            ).prefetch_related('seance_groupes', 'seance_professeurs')
-            for s in seances_conservees:
-                if not self._est_conservee(s, cibles_ids):
-                    continue
-                if s.salle_id:
-                    occupations_salles.add((s.creneau_id, s.salle_id))
-                prof_ids = {sp.professeur_id for sp in s.seance_professeurs.all()}
-                if not prof_ids and s.professeur_id:
-                    prof_ids = {s.professeur_id}
-                duree = float(s.creneau.duree_h or DUREE_SEANCE_H)
-                for pid in prof_ids:
-                    occupations_profs.add((s.creneau_id, pid))
-                    charges_conservees[pid] += duree
-                for sg in s.seance_groupes.all():
-                    occupations_groupes.add((s.creneau_id, sg.groupe_id))
-
             # Indisponibilités : bloquer les créneaux concernés pour les groupes et formateurs
             creneaux_par_j = creneaux_par_jour(creneaux)
             for gid, jours in groupes_jours_off.items():
@@ -274,6 +306,10 @@ class GenerateurEmploiDuTemps:
                 for j in jours:
                     for cid in creneaux_par_j.get(j, []):
                         occupations_profs.add((cid, pid))
+            for sid, jours in salles_jours_off.items():
+                for j in jours:
+                    for cid in creneaux_par_j.get(j, []):
+                        occupations_salles.add((cid, sid))
             dispos_qs = Disponibilite.objects.select_related('professeur', 'creneau')
             disponibilites_map = {
                 (d.professeur_id, d.creneau_id): d.etat
@@ -306,6 +342,12 @@ class GenerateurEmploiDuTemps:
                 modele.ajouter_critere(critere)
 
             resultat: ResultatPlacement = modele.resoudre(max_time_seconds=max_time_seconds)
+            avertissements_prealables = list(avertissements_manuels)
+            if avertissements_prealables:
+                resultat.avertissements = [
+                    *avertissements_prealables,
+                    *(resultat.avertissements or []),
+                ]
 
             # 5. Traitement du résultat du Solver
             if not resultat.succes:
@@ -323,6 +365,7 @@ class GenerateurEmploiDuTemps:
                     'message': resultat.message,
                     'etapes': resultat.etapes,
                     'diagnostics': resultat.avertissements[:10],
+                    'avertissements': resultat.avertissements[:50],
                 }
                 resume.update({
                     'succes': False,
@@ -503,6 +546,7 @@ class GenerateurEmploiDuTemps:
             'emploi_salles': emplois.get('salles', {}),
             'etapes': resultat.etapes,
             'efm_hors_date': resultat.avertissements,
+            'avertissements': resultat.avertissements,
         }
 
     # ─── Persistance ─────────────────────────────────────────────────────────
@@ -519,7 +563,7 @@ class GenerateurEmploiDuTemps:
             semaine=self.semaine,
             statut=Seance.STATUT_BROUILLON,
             verrouillee=False,
-        )
+        ).exclude(origine=Seance.ORIGINE_MANUEL)
         if groupes_cibles_ids is not None:
             anciens = anciens.filter(
                 Q(seance_groupes__groupe_id__in=list(groupes_cibles_ids))
@@ -548,6 +592,7 @@ class GenerateurEmploiDuTemps:
                 bloc_no=sp.bloc_no,
                 statut=Seance.STATUT_BROUILLON,
                 verrouillee=False,
+                origine=Seance.ORIGINE_AUTO,
                 tache=self.tache,
             )
             seances_a_creer.append(seance_obj)

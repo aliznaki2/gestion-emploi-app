@@ -176,24 +176,29 @@ class EmploiFormateurs:
             if len(sids) > len(libres):
                 nom = getattr(self.professeurs_map[pid], 'nom_complet', pid)
                 messages.append(
-                    f"formateur {nom} : {len(sids)} séance(s) à placer pour "
-                    f"{len(libres)} créneau(x) disponible(s)"
+                    f"formateur {nom} : {len(sids)} séance(s) ({len(sids) * DUREE_SEANCE_H:g} h) "
+                    f"à placer pour seulement {len(libres)} créneau(x) libre(s) "
+                    f"({len(libres) * DUREE_SEANCE_H:g} h) — vérifiez ses "
+                    "disponibilités/indisponibilités et les séances conservées"
                 )
         for gid, sids in self.seances_par_groupe.items():
             libres = {cid for sid in sids for cid in self.autorises[sid]}
             if len(sids) > len(libres):
                 messages.append(
                     f"groupe {gid} : {len(sids)} séance(s) à placer pour "
-                    f"{len(libres)} créneau(x) disponible(s)"
+                    f"{len(libres)} créneau(x) libre(s) — vérifiez les indisponibilités "
+                    "du groupe et les séances conservées"
                 )
         return messages
 
     def depassements_plafond(self) -> List[str]:
         """Formateurs dont la charge à placer dépasse le plafond hebdomadaire.
 
-        Chaque séance est placée exactement une fois, la charge d'un formateur
-        est donc connue avant la résolution : c'est une vérification, pas une
-        contrainte du modèle.  Les séances déjà conservées sont déduites.
+        Contrainte **souple** : ce n'est plus une cause d'échec du solveur.  Le
+        dépassement est pénalisé faiblement dans l'objectif et signalé en
+        avertissement.  Chaque séance étant placée exactement une fois, la
+        charge est connue avant la résolution ; les séances conservées sont
+        déduites.
         """
         messages = []
         for pid, sids in self.seances_par_prof.items():
@@ -206,9 +211,24 @@ class EmploiFormateurs:
                 nom = getattr(self.professeurs_map[pid], 'nom_complet', pid)
                 messages.append(
                     f"plafond hebdomadaire dépassé pour {nom} : {len(sids)} séance(s) "
-                    f"demandée(s), {max_seances} possible(s) ({float(plafond_h):g} h max)"
+                    f"demandée(s), {max_seances} possible(s) ({float(plafond_h):g} h max) — "
+                    "dépassement autorisé (avertissement)."
                 )
         return messages
+
+    def penalite_depassement_hebdo(self) -> int:
+        """Pénalité souple (constante) pour les plafonds hebdomadaires dépassés."""
+        total = 0
+        for pid, sids in self.seances_par_prof.items():
+            plafond_h = getattr(self.professeurs_map[pid], 'heures_max_semaine', None)
+            if not plafond_h:
+                continue
+            reste_h = float(plafond_h) - float(self.charges_conservees.get(pid, 0.0))
+            max_seances = max(0, int((reste_h + 1e-9) / DUREE_SEANCE_H))
+            exces = len(sids) - max_seances
+            if exces > 0:
+                total += exces * int(self.poids.depassement_hebdo)
+        return total
 
     # ─── Modèle ───────────────────────────────────────────────────────────
     def _occ(self, ids: Iterable[int], cid: int):
@@ -391,22 +411,25 @@ class EmploiFormateurs:
         debut = time.time()
         self._calculer_autorises()
 
-        diagnostics = self.depassements_plafond() + self.diagnostiquer()
-        if diagnostics and (
-            any(not self.autorises.get(s.id) for s in self.seances)
-            or any(d.startswith('plafond hebdomadaire') for d in diagnostics)
-        ):
+        # Les plafonds hebdomadaires sont une contrainte SOUPLE : ils ne
+        # provoquent plus d'échec, seulement une pénalité faible et un
+        # avertissement.  Seules les impossibilités réelles (aucun créneau
+        # libre suffisant pour un formateur ou un groupe) bloquent la génération.
+        avertissements_plafond = self.depassements_plafond()
+        diagnostics = self.diagnostiquer()
+        if diagnostics:
             return ResultatEmploiFormateurs(
                 succes=False,
                 statut='INFEASIBLE',
                 message="Emploi des formateurs impossible : " + "; ".join(diagnostics[:5]),
                 diagnostics=diagnostics,
+                avertissements=avertissements_plafond,
                 temps_ms=int((time.time() - debut) * 1000),
             )
 
         m = cp_model.CpModel()
         self._ajouter_variables_et_contraintes(m)
-        F = sum(self._penalites_formateurs(m))
+        F = sum(self._penalites_formateurs(m)) + self.penalite_depassement_hebdo()
         G = sum(self._penalites_groupes(m)) + sum(self._bonus_preferences())
 
         # ── Passe A : qualité de l'emploi des formateurs ─────────────────
@@ -429,7 +452,8 @@ class EmploiFormateurs:
                 )
             return ResultatEmploiFormateurs(
                 succes=False, statut=nom_a, message=message,
-                diagnostics=diagnostics, temps_ms=ms,
+                diagnostics=diagnostics, avertissements=avertissements_plafond,
+                temps_ms=ms,
             )
 
         creneau_a = self._extraire(solveur)
@@ -465,7 +489,11 @@ class EmploiFormateurs:
             objectif_stagiaires=g_val,
             borne=borne_a,
             diagnostics=diagnostics,
-            avertissements=self._avertissements_efm(creneau_final),
+            avertissements=(
+                self._avertissements_efm(creneau_final)
+                + avertissements_plafond
+                + self._avertissements_journees_10h(creneau_final)
+            ),
             temps_ms=int((time.time() - debut) * 1000),
         )
 
@@ -475,6 +503,23 @@ class EmploiFormateurs:
             if solveur.Value(var) == 1:
                 resultat[sid] = cid
         return resultat
+
+    def _avertissements_journees_10h(self, creneau_par_seance: Dict[int, int]) -> List[str]:
+        """Journées de 10 h (4 séances) acceptées mais signalées (contrainte souple)."""
+        alertes: List[str] = []
+        creneaux_par_jour = {c.id: c for c in self.creneaux}
+        for gid, sids in self.seances_par_groupe.items():
+            par_jour: Dict[int, int] = defaultdict(int)
+            for sid in sids:
+                jour = creneaux_par_jour[creneau_par_seance[sid]].jour
+                par_jour[jour] += 1
+            for jour, nb in sorted(par_jour.items()):
+                if nb >= 4:
+                    alertes.append(
+                        f"groupe {gid} : journée de {nb * DUREE_SEANCE_H:g} h le jour {jour} "
+                        "— contrainte souple (avertissement)."
+                    )
+        return alertes
 
     def _avertissements_efm(self, creneau_par_seance: Dict[int, int]) -> List[str]:
         """EFM qui n'ont pas pu être placés à leur date, avec la cause probable."""

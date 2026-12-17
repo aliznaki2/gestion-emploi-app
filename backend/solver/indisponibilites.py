@@ -9,13 +9,15 @@ def resoudre_indisponibilites(semaine):
       - groupes_off_semaine : set de groupe_id indisponibles toute la semaine
       - groupes_jours_off  : dict groupe_id -> set de jours (1..6) libres
       - profs_jours_off     : dict prof_id -> set de jours (1..6) libres
+      - salles_jours_off    : dict salle_id -> set de jours (1..6) libres
     """
     groupes_tous = set(Groupe.objects.filter(actif=True).values_list('id', flat=True))
     groupes_jours_off = {g: set() for g in groupes_tous}
     profs_jours_off = {}
+    salles_jours_off = {}
 
     indis = Indisponibilite.objects.filter(actif=True).select_related(
-        'groupe', 'professeur', 'semaine'
+        'groupe', 'professeur', 'salle', 'semaine'
     )
     for ind in indis:
         jours = set()
@@ -35,8 +37,12 @@ def resoudre_indisponibilites(semaine):
         if not jours:
             continue
 
-        if ind.type_cible == 'professeur' and ind.professeur_id:
-            profs_jours_off.setdefault(ind.professeur_id, set()).update(jours)
+        if ind.type_cible == 'professeur':
+            if ind.professeur_id:
+                profs_jours_off.setdefault(ind.professeur_id, set()).update(jours)
+        elif ind.type_cible == 'salle':
+            if ind.salle_id:
+                salles_jours_off.setdefault(ind.salle_id, set()).update(jours)
         else:
             if ind.type_cible == 'tous' or ind.groupe_id is None:
                 targets = list(groupes_tous)
@@ -46,7 +52,7 @@ def resoudre_indisponibilites(semaine):
                 groupes_jours_off.setdefault(g, set()).update(jours)
 
     groupes_off_semaine = {g for g, js in groupes_jours_off.items() if len(js) >= 6}
-    return groupes_off_semaine, groupes_jours_off, profs_jours_off
+    return groupes_off_semaine, groupes_jours_off, profs_jours_off, salles_jours_off
 
 
 def creneaux_par_jour(creneaux):

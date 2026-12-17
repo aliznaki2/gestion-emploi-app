@@ -487,6 +487,10 @@ class Disponibilite(models.Model):
     professeur = models.ForeignKey(Professeur, on_delete=models.CASCADE, related_name='disponibilites')
     creneau = models.ForeignKey(Creneau, on_delete=models.CASCADE, related_name='disponibilites')
     etat = models.CharField(max_length=20, choices=ETAT_CHOICES, default=ETAT_DISPONIBLE)
+    contrat_reference = models.CharField(
+        max_length=120, blank=True, default='',
+        verbose_name=_("Référence du contrat signé"),
+    )
 
     class Meta:
         verbose_name = _("Disponibilité Formateur")
@@ -761,15 +765,17 @@ class AffectationEnseignement(models.Model):
 
 
 class Indisponibilite(models.Model):
-    """Jour / semaine / periode libre pour un groupe ou un formateur."""
+    """Jour / semaine / periode libre pour un groupe, un formateur ou une salle."""
 
     TYPE_CIBLE_GROUPE = 'groupe'
     TYPE_CIBLE_PROFESSEUR = 'professeur'
+    TYPE_CIBLE_SALLE = 'salle'
     TYPE_CIBLE_TOUS = 'tous'
 
     TYPE_CIBLE_CHOICES = [
         (TYPE_CIBLE_GROUPE, 'Groupe'),
         (TYPE_CIBLE_PROFESSEUR, 'Formateur'),
+        (TYPE_CIBLE_SALLE, 'Salle'),
         (TYPE_CIBLE_TOUS, 'Tous les groupes'),
     ]
 
@@ -795,6 +801,10 @@ class Indisponibilite(models.Model):
         Professeur, on_delete=models.CASCADE, null=True, blank=True,
         related_name='indisponibilites', verbose_name=_("Formateur"),
     )
+    salle = models.ForeignKey(
+        Salle, on_delete=models.CASCADE, null=True, blank=True,
+        related_name='indisponibilites', verbose_name=_("Salle"),
+    )
     type_periode = models.CharField(
         max_length=20, choices=TYPE_PERIODE_CHOICES, default=TYPE_PERIODE_JOUR,
         verbose_name=_("Type de periode"),
@@ -809,6 +819,10 @@ class Indisponibilite(models.Model):
     date_debut = models.DateField(null=True, blank=True, verbose_name=_("Date de debut"))
     date_fin = models.DateField(null=True, blank=True, verbose_name=_("Date de fin"))
     motif = models.CharField(max_length=200, blank=True, default='', verbose_name=_("Motif"))
+    contrat_reference = models.CharField(
+        max_length=120, blank=True, default='',
+        verbose_name=_("Référence du contrat signé"),
+    )
     actif = models.BooleanField(default=True, verbose_name=_("Actif"))
     date_creation = models.DateTimeField(auto_now_add=True, verbose_name=_("Date de creation"))
 
@@ -818,7 +832,14 @@ class Indisponibilite(models.Model):
         ordering = ['-date_creation']
 
     def __str__(self):
-        cible = self.groupe.code if self.groupe else (self.professeur.nom_complet if self.professeur else 'Tous')
+        if self.groupe:
+            cible = self.groupe.code
+        elif self.professeur:
+            cible = self.professeur.nom_complet
+        elif self.salle:
+            cible = self.salle.nom
+        else:
+            cible = 'Tous'
         return f"{cible} - {self.get_type_periode_display()} ({self.motif or 'sans motif'})"
 
     def clean(self):
@@ -827,7 +848,19 @@ class Indisponibilite(models.Model):
             raise ValidationError("Un groupe est requis pour une indisponibilite de groupe.")
         if self.type_cible == self.TYPE_CIBLE_PROFESSEUR and not self.professeur:
             raise ValidationError("Un formateur est requis pour une indisponibilite de formateur.")
+        if self.type_cible == self.TYPE_CIBLE_SALLE and not self.salle:
+            raise ValidationError("Une salle est requise pour une indisponibilite de salle.")
         if self.type_cible == self.TYPE_CIBLE_TOUS:
+            self.groupe = None
+            self.professeur = None
+            self.salle = None
+        elif self.type_cible == self.TYPE_CIBLE_GROUPE:
+            self.professeur = None
+            self.salle = None
+        elif self.type_cible == self.TYPE_CIBLE_PROFESSEUR:
+            self.groupe = None
+            self.salle = None
+        elif self.type_cible == self.TYPE_CIBLE_SALLE:
             self.groupe = None
             self.professeur = None
         if self.type_periode == self.TYPE_PERIODE_JOUR:
@@ -957,6 +990,14 @@ class Seance(models.Model):
         (STATUT_VALIDE, 'Validé'),
     ]
 
+    ORIGINE_AUTO = 'auto'
+    ORIGINE_MANUEL = 'manuel'
+
+    ORIGINE_CHOICES = [
+        (ORIGINE_AUTO, 'Générée automatiquement'),
+        (ORIGINE_MANUEL, 'Saisie manuellement'),
+    ]
+
     unite = models.ForeignKey(UniteEnseignement, on_delete=models.CASCADE, related_name='seances')
     semaine = models.ForeignKey(Semaine, on_delete=models.CASCADE, related_name='seances')
     creneau = models.ForeignKey(Creneau, on_delete=models.PROTECT, related_name='seances')
@@ -967,6 +1008,10 @@ class Seance(models.Model):
     bloc_no = models.PositiveIntegerField(null=True, blank=True, verbose_name=_("Identifiant du Bloc"))
     statut = models.CharField(max_length=20, choices=STATUT_CHOICES, default=STATUT_BROUILLON)
     verrouillee = models.BooleanField(default=False, verbose_name=_("Verrouillée (non écrasable par régénération)"))
+    origine = models.CharField(
+        max_length=10, choices=ORIGINE_CHOICES, default=ORIGINE_AUTO,
+        verbose_name=_("Origine de la séance"),
+    )
     tache = models.ForeignKey(TacheGeneration, on_delete=models.SET_NULL, null=True, blank=True, related_name='seances')
     date_creation = models.DateTimeField(auto_now_add=True)
     date_modification = models.DateTimeField(auto_now=True)

@@ -28,10 +28,14 @@ class Poids:
     trou_formateur: int = 10      # créneau vide entre deux séances d'un formateur
     efm_par_jour: int = 5000      # par jour d'écart entre l'EFM placé et sa date
     preference: int = 80          # bonus (coût négatif) : créneau « préféré »
+    # Plafond hebdomadaire (35 h / heures_max_semaine) : contrainte SOUPLE.
+    # Poids faible : un dépassement est autorisé et signalé en avertissement.
+    depassement_hebdo: int = 5    # par séance au-delà du plafond hebdomadaire
 
     # ── Emploi des stagiaires (étape 1, passe B) ──────────────────────────
     trou_groupe: int = 30         # créneau vide entre deux séances d'un groupe
-    journee_10h: int = 40         # journée complète de 4 séances pour un groupe
+    # Journée de 10 h (4 séances) : contrainte SOUPLE à poids faible.
+    journee_10h: int = 10         # journée complète de 4 séances pour un groupe
     surcharge: int = 80           # par séance au-delà de 2 dans la même journée
     jour_vide: int = 200          # jour ouvrable (lun-ven) sans séance
 

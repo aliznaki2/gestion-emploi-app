@@ -5,16 +5,17 @@ from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 
 from .views import (
-    ConnexionTokenView, RafraichirTokenView, ProfilUtilisateurView,
+    RafraichirTokenView, ProfilUtilisateurView,
     GenerationViewSet, CalculerPassagesView, SeanceViewSet, ValiderSemaineView,
     ImportAvancementView, SemaineViewSet, GroupeViewSet,
     ProfesseurViewSet, SalleViewSet, CreneauViewSet,
     ModuleViewSet, DisponibiliteViewSet
 )
+from .views_auth import ConnexionUniqueView as ConnexionUniqueViewAuth
 from .compat_views import (
     health_check, get_semaines_compat, init_semaines_compat,
     get_creneaux_compat, get_types_salles_compat, get_unites_compat,
-    get_emploi_du_temps_compat, get_stats_compat,
+    get_emploi_du_temps_compat, get_stats_compat, get_stats_groupes_compat,
     generer_semaine_compat, valider_semaine_compat, vider_semaine_compat,
     groupes_collection, groupe_detail,
     professeurs_collection, professeur_detail,
@@ -84,6 +85,8 @@ urlpatterns = [
     path('emploi-du-temps/<int:semaine_id>/', get_emploi_du_temps_compat),
     path('stats/<int:semaine_id>', get_stats_compat, name='compat_stats'),
     path('stats/<int:semaine_id>/', get_stats_compat),
+    path('stats-groupes/<int:semaine_id>', get_stats_groupes_compat, name='compat_stats_groupes'),
+    path('stats-groupes/<int:semaine_id>/', get_stats_groupes_compat),
     path('generer/<int:semaine_id>', generer_semaine_compat, name='compat_generer'),
     path('generer/<int:semaine_id>/', generer_semaine_compat),
     path('semaines/<int:semaine_id>/valider', valider_semaine_compat, name='compat_valider'),
@@ -91,7 +94,7 @@ urlpatterns = [
     path('vider-semaine/<int:semaine_id>/', vider_semaine_compat),
 
     # ─── Authentification JWT & Profil ───────────────────────────────────────
-    path('auth/connexion/', ConnexionTokenView.as_view(), name='token_obtain_pair'),
+    path('auth/connexion/', ConnexionUniqueViewAuth.as_view(), name='token_obtain_pair'),
     path('auth/rafraichir/', RafraichirTokenView.as_view(), name='token_refresh'),
     path('auth/profil/', ProfilUtilisateurView.as_view(), name='profil_utilisateur'),
 

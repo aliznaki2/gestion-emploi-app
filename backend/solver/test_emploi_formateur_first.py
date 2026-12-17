@@ -106,12 +106,33 @@ class EmploiFormateursModeleTest(SimpleTestCase):
         self.assertTrue(res.avertissements, "l'EFM décalé doit être signalé")
 
     def test_plafond_hebdomadaire_deduit_les_seances_conservees(self):
+        """Le plafond est une contrainte souple : la génération aboutit avec un
+        avertissement même si les séances conservées réduisent la marge."""
         creneaux = _creneaux()
         seances = [_seance(i, [10 + i], [1], nature='simple') for i in (1, 2)]
         # Plafond 7,5 h = 3 séances ; 2 déjà conservées (5 h) → une seule possible.
         res = _resoudre(seances, creneaux, [_prof(1, heures_max=7.5)], charges={1: 5.0})
-        self.assertFalse(res.succes)
-        self.assertIn('plafond', res.message)
+        self.assertTrue(res.succes, res.message)
+        self.assertEqual(len(res.creneau_par_seance), 2)
+        self.assertTrue(
+            any('plafond' in a for a in res.avertissements),
+            f"L'avertissement de plafond est attendu, obtenu : {res.avertissements}",
+        )
+        # La pénalité souple reste appliquée dans l'objectif formateurs.
+        self.assertGreaterEqual(res.objectif_formateurs, 0)
+
+    def test_journee_10h_signalee_mais_non_bloquante(self):
+        """Quatre séances d'un même groupe sur la même journée (10 h) sont
+        acceptées mais signalées comme contrainte souple."""
+        creneaux = _creneaux(jours=(1,))
+        seances = [_seance(i, [10], [1], nature='simple') for i in (1, 2, 3, 4)]
+        res = _resoudre(seances, creneaux, [_prof(1)])
+        self.assertTrue(res.succes, res.message)
+        self.assertEqual(len(res.creneau_par_seance), 4)
+        self.assertTrue(
+            any('10 h' in a for a in res.avertissements),
+            f"L'avertissement de journée de 10 h est attendu, obtenu : {res.avertissements}",
+        )
 
     def test_capacite_des_salles_par_type(self):
         """Une seule salle d'un type : deux séances qui n'acceptent que ce type ne coexistent pas."""
@@ -206,3 +227,110 @@ class PipelineIntegrationTest(TestCase):
         )
         self.assertEqual(avant, apres, "les brouillons des autres groupes ont été supprimés")
         self.assertTrue(Seance.objects.filter(semaine=self.semaine, seance_groupes__groupe_id=cible).exists())
+
+    def test_indisponibilite_salle_bloque_les_seances_automatiques(self):
+        """Aucune séance automatique n'est placée dans une salle indisponible."""
+        from core.models import Indisponibilite, Salle, Seance
+
+        salles_sc = list(Salle.objects.filter(type_salle__code='SC'))
+        self.assertTrue(salles_sc)
+        for salle in salles_sc:
+            Indisponibilite.objects.create(
+                type_cible=Indisponibilite.TYPE_CIBLE_SALLE,
+                salle=salle,
+                type_periode=Indisponibilite.TYPE_PERIODE_JOUR,
+                semaine=self.semaine, jour=1,
+            )
+
+        resultat = self._generer()
+        self.assertTrue(resultat['succes'], resultat['message'])
+        self.assertFalse(
+            Seance.objects.filter(
+                semaine=self.semaine, creneau__jour=1,
+                origine=Seance.ORIGINE_AUTO, salle__in=salles_sc,
+            ).exists(),
+            "Une salle indisponible un jour donné ne doit recevoir aucune séance automatique ce jour-là.",
+        )
+
+    def test_disponibilites_indisponibilites_et_seance_manuelle(self):
+        """La génération respecte les disponibilités/indisponibilités et conserve
+        une séance manuelle, même placée un jour d'indisponibilité (avertie)."""
+        from core.models import (
+            Creneau, Disponibilite, Groupe, Indisponibilite, Professeur, Salle,
+            Seance, SeanceGroupe, SeanceProfesseur, UniteEnseignement,
+        )
+
+        prof_bloque = Professeur.objects.get(matricule='M1001')
+        prof_cours = Professeur.objects.get(matricule='M1002')
+        groupe = Groupe.objects.get(code='DEV101')
+        salle = Salle.objects.get(nom='Salle 101')
+        creneau_samedi = Creneau.objects.get(jour=6, numero_seance=1)
+        creneau_lundi = Creneau.objects.get(jour=1, numero_seance=1)
+        ue = UniteEnseignement.objects.filter(
+            module__code='M102', unite_groupes__groupe=groupe
+        ).first()
+
+        # Formateur indisponible le samedi (indisponibilité jour).
+        Indisponibilite.objects.create(
+            type_cible=Indisponibilite.TYPE_CIBLE_PROFESSEUR,
+            professeur=prof_bloque,
+            type_periode=Indisponibilite.TYPE_PERIODE_JOUR,
+            semaine=self.semaine, jour=6,
+        )
+        # Créneau bloqué par la disponibilité d'un autre formateur (lundi S1).
+        Disponibilite.objects.update_or_create(
+            professeur=prof_cours, creneau=creneau_lundi,
+            defaults={'etat': Disponibilite.ETAT_BLOQUE},
+        )
+
+        # Séance saisie manuellement sur le jour d'indisponibilité.
+        manuelle = Seance.objects.create(
+            unite=ue, semaine=self.semaine, creneau=creneau_samedi,
+            salle=salle, professeur=prof_bloque,
+            statut=Seance.STATUT_BROUILLON, origine=Seance.ORIGINE_MANUEL,
+        )
+        SeanceGroupe.objects.create(
+            seance=manuelle, groupe=groupe, semaine=self.semaine, creneau=creneau_samedi,
+        )
+        SeanceProfesseur.objects.create(
+            seance=manuelle, professeur=prof_bloque,
+            semaine=self.semaine, creneau=creneau_samedi,
+        )
+
+        resultat = self._generer()
+        self.assertTrue(resultat['succes'], resultat['message'])
+
+        manuelle.refresh_from_db()
+        self.assertEqual(manuelle.origine, Seance.ORIGINE_MANUEL)
+        avertissements = resultat['resume']['phase3'].get('avertissements') or []
+        self.assertTrue(
+            any('manuelle' in a.lower() and 'indisponibilit' in a.lower()
+                for a in avertissements),
+            f"Avertissement de séance manuelle en conflit attendu, obtenu : {avertissements}",
+        )
+
+        # Le créneau bloqué par la disponibilité ne reçoit aucune séance auto.
+        self.assertFalse(
+            Seance.objects.filter(
+                semaine=self.semaine, creneau=creneau_lundi,
+                origine=Seance.ORIGINE_AUTO,
+                seance_professeurs__professeur=prof_cours,
+            ).exists(),
+            "Un créneau de disponibilité bloquée ne doit pas recevoir de séance automatique.",
+        )
+        # Le jour d'indisponibilité du formateur ne reçoit aucune séance auto.
+        self.assertFalse(
+            Seance.objects.filter(
+                semaine=self.semaine, creneau__jour=6,
+                origine=Seance.ORIGINE_AUTO,
+            ).filter(
+                seance_professeurs__professeur=prof_bloque
+            ).exists(),
+            "Un jour d'indisponibilité ne doit pas recevoir de séance automatique.",
+        )
+        # Toutes les séances générées automatiquement portent l'origine auto.
+        self.assertFalse(
+            Seance.objects.filter(semaine=self.semaine).exclude(
+                origine__in=[Seance.ORIGINE_AUTO, Seance.ORIGINE_MANUEL]
+            ).exists()
+        )

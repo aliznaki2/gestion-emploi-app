@@ -17,6 +17,14 @@ const JOURS = [
   { id: 6, nom: 'Samedi' },
 ]
 
+const CYCLE_DISPO = { disponible: 'bloque', bloque: 'prefere', prefere: 'disponible' }
+const LIBELLES_DISPO = { disponible: 'Disponible', bloque: 'Indisponible', prefere: 'Préféré' }
+const STYLES_DISPO = {
+  disponible: { background: '#ecfdf5', border: '1px solid #86efac', color: '#166534' },
+  bloque: { background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c' },
+  prefere: { background: '#eff6ff', border: '1px solid #bfdbfe', color: '#1d4ed8' },
+}
+
 const CHAMPS_PROFIL_LABELS = {
   email: 'Email',
   telephone: 'Téléphone',
@@ -2366,17 +2374,19 @@ function DeleteFiliereModal({ filiere, onClose, onConfirm, loading }) {
 }
 
 // ─── Modal Créer / Modifier Indisponibilité ──────────────────────────────────
-function IndisponibiliteModal({ indispo, groupes, professeurs, semaines, onClose, onSave }) {
+function IndisponibiliteModal({ indispo, groupes, professeurs, salles, semaines, onClose, onSave }) {
   const isEdit = Boolean(indispo?.id)
   const [typeCible, setTypeCible] = useState(indispo?.type_cible || 'groupe')
   const [groupeId, setGroupeId] = useState(indispo?.groupe_id || '')
   const [profId, setProfId] = useState(indispo?.professeur_id || '')
+  const [salleId, setSalleId] = useState(indispo?.salle_id || '')
   const [typePeriode, setTypePeriode] = useState(indispo?.type_periode || 'jour')
   const [semaineId, setSemaineId] = useState(indispo?.semaine_id || (semaines?.[0]?.id || ''))
   const [jour, setJour] = useState(indispo?.jour || 1)
   const [dateDebut, setDateDebut] = useState(indispo?.date_debut || '')
   const [dateFin, setDateFin] = useState(indispo?.date_fin || '')
   const [motif, setMotif] = useState(indispo?.motif || '')
+  const [contratReference, setContratReference] = useState(indispo?.contrat_reference || '')
   const [actif, setActif] = useState(indispo?.actif ?? true)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -2395,6 +2405,10 @@ function IndisponibiliteModal({ indispo, groupes, professeurs, semaines, onClose
       setError('Veuillez sélectionner un formateur.')
       return
     }
+    if (typeCible === 'salle' && !salleId) {
+      setError('Veuillez sélectionner une salle.')
+      return
+    }
     setLoading(true)
     setError('')
     try {
@@ -2402,10 +2416,12 @@ function IndisponibiliteModal({ indispo, groupes, professeurs, semaines, onClose
         type_cible: typeCible,
         type_periode: typePeriode,
         motif: motif.trim(),
+        contrat_reference: contratReference.trim(),
         actif,
       }
       if (typeCible === 'groupe') payload.groupe_id = groupeId ? +groupeId : null
       if (typeCible === 'professeur') payload.professeur_id = profId ? +profId : null
+      if (typeCible === 'salle') payload.salle_id = salleId ? +salleId : null
       if (typePeriode === 'jour' || typePeriode === 'semaine') payload.semaine_id = semaineId ? +semaineId : null
       if (typePeriode === 'jour') payload.jour = +jour
       if (typePeriode === 'periode') {
@@ -2445,6 +2461,7 @@ function IndisponibiliteModal({ indispo, groupes, professeurs, semaines, onClose
               <select value={typeCible} onChange={e => setTypeCible(e.target.value)}>
                 <option value="groupe">Groupe</option>
                 <option value="professeur">Formateur</option>
+                <option value="salle">Salle</option>
                 <option value="tous">Tous les groupes</option>
               </select>
             </div>
@@ -2479,6 +2496,18 @@ function IndisponibiliteModal({ indispo, groupes, professeurs, semaines, onClose
                 options={professeurs.map(p => ({ value: p.id, label: p.nom_complet }))}
                 placeholder="Rechercher un formateur…"
               />
+            </div>
+          )}
+
+          {typeCible === 'salle' && (
+            <div className="modal-field">
+              <label>Salle *</label>
+              <select value={salleId} onChange={e => setSalleId(e.target.value)} required>
+                <option value="">— Sélectionner —</option>
+                {(salles || []).map(s => (
+                  <option key={s.id} value={s.id}>{s.nom}</option>
+                ))}
+              </select>
             </div>
           )}
 
@@ -2521,6 +2550,12 @@ function IndisponibiliteModal({ indispo, groupes, professeurs, semaines, onClose
           )}
 
           <div className="modal-field">
+            <label>Référence du contrat signé</label>
+            <input type="text" placeholder="Ex: CTR-2026-014" value={contratReference}
+              onChange={e => setContratReference(e.target.value)} />
+          </div>
+
+          <div className="modal-field">
             <label>Motif</label>
             <input type="text" placeholder="Ex: Vacances, Formation, Maladie..." value={motif}
               onChange={e => setMotif(e.target.value)} />
@@ -2551,7 +2586,7 @@ function DeleteIndispoModal({ indispo, onClose, onConfirm, loading }) {
       <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: 440 }}>
         <h3 style={{ margin: 0, fontSize: 18, color: '#dc2626' }}>Confirmer la suppression</h3>
         <p style={{ margin: '16px 0 20px', fontSize: 14, color: '#334155', lineHeight: 1.5 }}>
-          Supprimer cette indisponibilité ({indispo.type_cible} — {indispo.type_periode_libelle || indispo.type_periode}) ?
+          Supprimer cette indisponibilité ({indispo.type_cible_libelle || indispo.type_cible} — {indispo.type_periode_libelle || indispo.type_periode}) ?
         </p>
         <div className="modal-actions">
           <button type="button" className="btn btn-ghost" onClick={onClose} disabled={loading}>Annuler</button>
@@ -2665,6 +2700,16 @@ const DASH_NAV = [
       </svg>
     ),
   },
+  {
+    id: 'disponibilites',
+    label: 'Disponibilités',
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" />
+        <polyline points="12 6 12 12 16 14" />
+      </svg>
+    ),
+  },
 ]
 
 export default function Dashboard({ role = 'admin', onLogout }) {
@@ -2685,7 +2730,16 @@ export default function Dashboard({ role = 'admin', onLogout }) {
   const [filieres, setFilieres] = useState([])
   const [modules, setModules] = useState([])
   const [secteurs, setSecteurs] = useState([])
-  const [stats, setStats] = useState(null)
+  const [statsGroupes, setStatsGroupes] = useState([])
+
+  // Disponibilités des formateurs (admin)
+  const [adminDispoProfId, setAdminDispoProfId] = useState('')
+  const [adminDispos, setAdminDispos] = useState({})
+  const [adminDispoContrat, setAdminDispoContrat] = useState('')
+  const [adminDispoLoading, setAdminDispoLoading] = useState(false)
+  const [adminDispoSaving, setAdminDispoSaving] = useState(false)
+  const [adminDispoMessage, setAdminDispoMessage] = useState('')
+  const [adminDispoError, setAdminDispoError] = useState('')
 
   // Demandes de modification de profil formateur
   const [demandesProfil, setDemandesProfil] = useState([])
@@ -2822,12 +2876,12 @@ export default function Dashboard({ role = 'admin', onLogout }) {
     if (!semaineId) return
     setLoadingSeances(true)
     try {
-      const [sc, st] = await Promise.all([
+      const [sc, sg] = await Promise.all([
         apiFetch(`${API}/emploi-du-temps/${semaineId}`),
-        apiFetch(`${API}/stats/${semaineId}`).catch(() => null),
+        apiFetch(`${API}/stats-groupes/${semaineId}`).catch(() => []),
       ])
       setSeances(sc)
-      setStats(st)
+      setStatsGroupes(Array.isArray(sg) ? sg : [])
     } catch (e) {
       addToast(e.message, 'error')
     } finally {
@@ -3399,10 +3453,113 @@ export default function Dashboard({ role = 'admin', onLogout }) {
         (i.motif && i.motif.toLowerCase().includes(q)) ||
         (i.groupe_code && i.groupe_code.toLowerCase().includes(q)) ||
         (i.professeur_nom && i.professeur_nom.toLowerCase().includes(q)) ||
+        (i.salle_nom && i.salle_nom.toLowerCase().includes(q)) ||
         (i.type_cible && i.type_cible.toLowerCase().includes(q))
       )
     })
   }, [indisponibilites, indispoSearch])
+
+  // ─── Disponibilités admin & stats par groupe ───────────────────────────────
+  const statsGroupeMap = useMemo(() => {
+    const map = {}
+    for (const st of statsGroupes) map[st.groupe_id] = st
+    return map
+  }, [statsGroupes])
+
+  const creneauxParCellule = useMemo(() => {
+    const map = {}
+    for (const c of creneaux) map[`${c.jour}-${c.numero_seance}`] = c
+    return map
+  }, [creneaux])
+
+  useEffect(() => {
+    if (activeNav === 'disponibilites' && !adminDispoProfId && professeurs.length > 0) {
+      const defaut = professeurs.find(p => p.actif !== false) || professeurs[0]
+      setAdminDispoProfId(String(defaut.id))
+    }
+  }, [activeNav, professeurs, adminDispoProfId])
+
+  useEffect(() => {
+    if (!adminDispoProfId) return
+    let actif = true
+    setAdminDispoLoading(true)
+    setAdminDispoError('')
+    setAdminDispoMessage('')
+    apiFetch(`${API}/disponibilites?professeur=${adminDispoProfId}`)
+      .then((liste) => {
+        if (!actif) return
+        const map = {}
+        let contrat = ''
+        ;(liste || []).forEach((d) => {
+          map[d.creneau_id] = d.etat
+          if (d.contrat_reference && !contrat) contrat = d.contrat_reference
+        })
+        setAdminDispos(map)
+        setAdminDispoContrat(contrat)
+      })
+      .catch((err) => {
+        if (actif) setAdminDispoError(err.message || 'Impossible de charger les disponibilités.')
+      })
+      .finally(() => {
+        if (actif) setAdminDispoLoading(false)
+      })
+    return () => { actif = false }
+  }, [adminDispoProfId])
+
+  const adminEtatCreneau = (creneauId) => {
+    const etat = adminDispos[creneauId]
+    return etat === 'bloque' || etat === 'prefere' ? etat : 'disponible'
+  }
+
+  const adminBasculerCreneau = (creneauId) => {
+    const suivant = CYCLE_DISPO[adminEtatCreneau(creneauId)] || 'disponible'
+    setAdminDispos(prev => ({ ...prev, [creneauId]: suivant }))
+    setAdminDispoMessage('')
+  }
+
+  const adminToutDisponible = () => {
+    setAdminDispos({})
+    setAdminDispoMessage('')
+  }
+
+  const adminToutIndisponible = () => {
+    const map = {}
+    creneaux.forEach((c) => { map[c.id] = 'bloque' })
+    setAdminDispos(map)
+    setAdminDispoMessage('')
+  }
+
+  const adminEnregistrerDispos = async () => {
+    if (!adminDispoProfId) return
+    setAdminDispoSaving(true)
+    setAdminDispoError('')
+    setAdminDispoMessage('')
+    try {
+      const contrat = adminDispoContrat.trim()
+      const disponibilites = creneaux.map((c) => ({
+        creneau_id: c.id,
+        etat: adminEtatCreneau(c.id),
+        contrat_reference: contrat,
+      }))
+      const enregistrees = await apiFetch(`${API}/disponibilites`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          professeur_id: Number(adminDispoProfId),
+          contrat_reference: contrat,
+          disponibilites,
+        }),
+      })
+      const map = {}
+      ;(enregistrees || []).forEach((d) => { map[d.creneau_id] = d.etat })
+      setAdminDispos(map)
+      setAdminDispoMessage('Disponibilités enregistrées pour ce formateur.')
+      addToast('Disponibilités enregistrées.', 'success')
+    } catch (err) {
+      setAdminDispoError(err.message || "Erreur lors de l'enregistrement des disponibilités.")
+    } finally {
+      setAdminDispoSaving(false)
+    }
+  }
 
   // Groupes structured by sections (DEV 1ère, DEV 2ème, ID 1ère, ID 2ème, GE, etc.)
   const groupedSections = useMemo(() => {
@@ -3614,6 +3771,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
               {activeNav === 'modules' && 'Gestion des Modules'}
               {activeNav === 'filieres' && 'Gestion des Filières'}
               {activeNav === 'indispos' && 'Congés & Jours libres'}
+              {activeNav === 'disponibilites' && 'Disponibilités des formateurs'}
             </h1>
             <p className="dash-topbar-sub">
               {institute.name} · {institute.district}, {institute.city}
@@ -3839,6 +3997,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                     <thead>
                       <tr>
                         <th rowSpan={3}>Groupe</th>
+                        <th rowSpan={3}>Statistiques</th>
                         <th rowSpan={3}>Information</th>
                         <th colSpan={4}>Lundi</th>
                         <th colSpan={4}>Mardi</th>
@@ -3925,19 +4084,35 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                         <Fragment key={section.id}>
                           {/* ── Section Title Banner (e.g. DEV 1ÈRE ANNÉE, DEV 2ÈME ANNÉE) ── */}
                           <tr className="section-divider-row">
-                            <td colSpan={27} className="section-divider-cell">
+                            <td colSpan={28} className="section-divider-cell">
                               {section.title}
                             </td>
                           </tr>
 
                           {section.groupes.map(groupe => {
                             const displayCode = formatGroupeDisplay(groupe.code)
+                            const st = statsGroupeMap[groupe.id]
 
                             return (
                               <Fragment key={groupe.id}>
                                 {/* ROW 1: FORMATEUR */}
                                 <tr>
                                   <td rowSpan={3} className="groupe">{displayCode}</td>
+                                  <td rowSpan={3} style={{ fontSize: 11, lineHeight: 1.45, verticalAlign: 'top', padding: '6px 8px', minWidth: 155, color: '#334155' }}>
+                                    {st ? (
+                                      <>
+                                        <div><strong>{st.heures_semaine} h</strong> / semaine</div>
+                                        <div>{st.nb_seances} séance{st.nb_seances > 1 ? 's' : ''}</div>
+                                        <div>{st.nb_trous} trou{st.nb_trous > 1 ? 's' : ''} · {st.nb_jours} jour{st.nb_jours > 1 ? 's' : ''}</div>
+                                        <div style={st.nb_journees_10h > 0 ? { color: '#b45309', fontWeight: 600 } : undefined}>
+                                          {st.nb_journees_10h} journée{st.nb_journees_10h > 1 ? 's' : ''} de 10 h
+                                        </div>
+                                        <div title={(st.modules || []).map(m => `${m.module_code} : ${m.heures} h`).join('\n')}>
+                                          {st.nb_modules} module{st.nb_modules > 1 ? 's' : ''}{(st.modules || []).length > 0 ? ` : ${(st.modules || []).map(m => m.module_code).join(', ')}` : ''}
+                                        </div>
+                                      </>
+                                    ) : '—'}
+                                  </td>
                                   <td className="type">FORMATEUR</td>
 
                                   {ALL_24_SLOTS.map(slot => {
@@ -5920,6 +6095,151 @@ export default function Dashboard({ role = 'admin', onLogout }) {
               </div>
             </div>
           )}
+          {/* ── DISPONIBILITÉS FORMATEURS VIEW (ADMIN) ── */}
+          {activeNav === 'disponibilites' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              <div style={{
+                background: '#fff', borderRadius: 12, padding: '20px 24px',
+                boxShadow: '0 1px 4px rgba(0,0,0,0.06)', border: '1px solid #e2e8f0',
+                display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                flexWrap: 'wrap', gap: 16,
+              }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20, color: '#0f2d5e', fontWeight: 700 }}>
+                    Disponibilités des formateurs
+                  </h2>
+                  <p style={{ margin: '4px 0 0', fontSize: 13, color: '#64748b' }}>
+                    Gérées exclusivement par l'administration et rattachées au contrat signé.
+                    Le moteur de génération utilise ces disponibilités. Cliquez sur un créneau :
+                    Disponible → Indisponible → Préféré.
+                  </p>
+                </div>
+              </div>
+
+              <div style={{
+                background: '#fff', borderRadius: 12, padding: '16px 20px',
+                boxShadow: '0 1px 4px rgba(0,0,0,0.06)', border: '1px solid #e2e8f0',
+                display: 'flex', alignItems: 'flex-end', gap: 14, flexWrap: 'wrap',
+              }}>
+                <div className="modal-field" style={{ marginBottom: 0, minWidth: 240 }}>
+                  <label>Formateur</label>
+                  <select value={adminDispoProfId} onChange={e => setAdminDispoProfId(e.target.value)}>
+                    {professeurs.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.nom_complet}{p.matricule ? ` (${p.matricule})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="modal-field" style={{ marginBottom: 0, flex: '1 1 240px' }}>
+                  <label>Référence du contrat signé</label>
+                  <input
+                    type="text"
+                    placeholder="Ex: CTR-2026-014"
+                    value={adminDispoContrat}
+                    onChange={e => setAdminDispoContrat(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-ghost" onClick={adminToutDisponible}>
+                    Tout disponible
+                  </button>
+                  <button type="button" className="btn btn-ghost" onClick={adminToutIndisponible}>
+                    Tout indisponible
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={adminEnregistrerDispos}
+                    disabled={adminDispoSaving || adminDispoLoading || !adminDispoProfId}
+                  >
+                    {adminDispoSaving ? 'Enregistrement…' : 'Enregistrer'}
+                  </button>
+                </div>
+              </div>
+
+              {adminDispoError && (
+                <div className="alert-banner error"><span>{adminDispoError}</span></div>
+              )}
+              {adminDispoMessage && (
+                <div style={{
+                  background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46',
+                  padding: '10px 14px', borderRadius: 8, fontSize: 13,
+                }}>
+                  {adminDispoMessage}
+                </div>
+              )}
+
+              <div style={{
+                background: '#fff', borderRadius: 12, padding: '18px 20px',
+                boxShadow: '0 1px 4px rgba(0,0,0,0.06)', border: '1px solid #e2e8f0',
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
+                  <div style={{ fontSize: 13, color: '#475569' }}>
+                    <strong>{creneaux.filter(c => adminEtatCreneau(c.id) !== 'bloque').length}</strong> créneau(x) disponible(s)
+                    {' · '}
+                    <strong>{creneaux.filter(c => adminEtatCreneau(c.id) === 'prefere').length}</strong> préféré(s)
+                    {' · '}
+                    <strong>{creneaux.filter(c => adminEtatCreneau(c.id) === 'bloque').length}</strong> indisponible(s)
+                  </div>
+                </div>
+                {adminDispoLoading ? (
+                  <div style={{ padding: 36, textAlign: 'center', color: '#64748b' }}>
+                    Chargement des disponibilités…
+                  </div>
+                ) : (
+                  <div style={{ overflowX: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'separate', borderSpacing: 6, minWidth: 760 }}>
+                      <thead>
+                        <tr>
+                          <th style={{ textAlign: 'left', fontSize: 12, color: '#64748b', padding: '4px 8px' }}>Séance</th>
+                          {JOURS.map(j => (
+                            <th key={j.id} style={{ fontSize: 12, color: '#334155', padding: '4px 8px' }}>{j.nom}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {[1, 2, 3, 4].map(numero => (
+                          <tr key={numero}>
+                            <th style={{ textAlign: 'left', fontSize: 12, color: '#475569', whiteSpace: 'nowrap', padding: '4px 8px' }}>
+                              Séance {numero}
+                              <br />
+                              <small style={{ fontWeight: 400, color: '#94a3b8' }}>{getSlotHoraire(1, numero)}</small>
+                            </th>
+                            {JOURS.map(jour => {
+                              const creneau = creneauxParCellule[`${jour.id}-${numero}`]
+                              if (!creneau) {
+                                return <td key={jour.id} style={{ textAlign: 'center', color: '#cbd5e1' }}>—</td>
+                              }
+                              const etat = adminEtatCreneau(creneau.id)
+                              return (
+                                <td key={jour.id}>
+                                  <button
+                                    type="button"
+                                    onClick={() => adminBasculerCreneau(creneau.id)}
+                                    title={`${jour.nom} · Séance ${numero} — ${LIBELLES_DISPO[etat]}`}
+                                    style={{
+                                      width: '100%', minHeight: 52, borderRadius: 8, cursor: 'pointer',
+                                      fontSize: 12, fontWeight: 600, padding: '6px 4px', ...STYLES_DISPO[etat],
+                                    }}
+                                  >
+                                    {LIBELLES_DISPO[etat]}
+                                    <br />
+                                    <small style={{ fontWeight: 400, opacity: 0.8 }}>{getSlotHoraire(jour.id, numero)}</small>
+                                  </button>
+                                </td>
+                              )
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* ── INDISPONIBILITÉS VIEW ── */}
           {activeNav === 'indispos' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -5942,7 +6262,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                     </span>
                   </div>
                   <p style={{ margin: '4px 0 0', fontSize: 13, color: '#64748b' }}>
-                    Jours / semaines / périodes libres pour un groupe, un formateur ou tous les groupes — pris en compte par le planificateur
+                    Jours / semaines / périodes libres pour un groupe, un formateur, une salle ou tous les groupes — pris en compte par le planificateur
                   </p>
                 </div>
                 <button
@@ -5963,7 +6283,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                 <div style={{ flex: '1 1 260px', minWidth: 200 }}>
                   <input
                     type="text"
-                    placeholder="Rechercher (motif, groupe, formateur...)"
+                    placeholder="Rechercher (motif, groupe, formateur, salle...)"
                     value={indispoSearch}
                     onChange={e => setIndispoSearch(e.target.value)}
                     style={{
@@ -5989,6 +6309,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                         <th style={{ padding: '14px 18px' }}>Période</th>
                         <th style={{ padding: '14px 18px' }}>Détail</th>
                         <th style={{ padding: '14px 18px' }}>Motif</th>
+                        <th style={{ padding: '14px 18px' }}>Contrat</th>
                         <th style={{ padding: '14px 18px', textAlign: 'center' }}>Actif</th>
                         <th style={{ padding: '14px 18px', textAlign: 'right' }}>Actions</th>
                       </tr>
@@ -5996,7 +6317,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                     <tbody>
                       {filteredIndisposList.length === 0 ? (
                         <tr>
-                          <td colSpan={6} style={{ padding: 48, textAlign: 'center', color: '#94a3b8' }}>
+                          <td colSpan={7} style={{ padding: 48, textAlign: 'center', color: '#94a3b8' }}>
                             <div style={{ fontWeight: 600, fontSize: 15, color: '#475569' }}>Aucune indisponibilité</div>
                             <div style={{ fontSize: 13, marginTop: 4 }}>Cliquez sur « + Ajouter » pour en créer une</div>
                           </td>
@@ -6011,7 +6332,8 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                           <td style={{ padding: '14px 18px', fontWeight: 600, color: '#0f172a' }}>
                             {i.type_cible === 'tous' ? 'Tous les groupes' :
                               i.type_cible === 'groupe' ? (i.groupe_code || '—') :
-                                (i.professeur_nom || '—')}
+                                i.type_cible === 'salle' ? (i.salle_nom || '—') :
+                                  (i.professeur_nom || '—')}
                           </td>
                           <td style={{ padding: '14px 18px', color: '#475569' }}>
                             {i.type_periode_libelle || i.type_periode}
@@ -6022,6 +6344,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
                             {i.type_periode === 'periode' && `${i.date_debut} → ${i.date_fin}`}
                           </td>
                           <td style={{ padding: '14px 18px', color: '#475569' }}>{i.motif || '—'}</td>
+                          <td style={{ padding: '14px 18px', color: '#475569', fontSize: 12 }}>{i.contrat_reference || '—'}</td>
                           <td style={{ padding: '14px 18px', textAlign: 'center' }}>
                             {i.actif ? '✓' : '—'}
                           </td>
@@ -6249,6 +6572,7 @@ export default function Dashboard({ role = 'admin', onLogout }) {
           indispo={editingIndispo}
           groupes={groupes}
           professeurs={professeurs}
+          salles={salles}
           semaines={semaines}
           onClose={() => {
             setIndispoModalOpen(false)

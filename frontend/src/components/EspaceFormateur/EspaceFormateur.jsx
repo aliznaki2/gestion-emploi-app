@@ -17,7 +17,6 @@ const NUMEROS_SEANCE = [1, 2, 3, 4]
 
 const PAGES = [
   { id: 'accueil', label: 'Accueil' },
-  { id: 'disponibilites', label: 'Mes disponibilités' },
   { id: 'emploi', label: 'Mon emploi du temps' },
   { id: 'affectations', label: 'Mes affectations' },
   { id: 'profil', label: 'Mon Profil' },
@@ -52,14 +51,6 @@ const formProfilVide = {
   salle_preferee_id: '',
   salle_preferee_matin_id: '',
   salle_preferee_apm_id: '',
-}
-
-const ETATS = ['disponible', 'bloque', 'prefere']
-const CYCLE_ETATS = { disponible: 'bloque', bloque: 'prefere', prefere: 'disponible' }
-const LIBELLES_ETATS = {
-  disponible: 'Disponible',
-  bloque: 'Indisponible',
-  prefere: '★ Préféré',
 }
 
 const formatDate = (value) => {
@@ -134,9 +125,8 @@ const SemaineSelect = ({ semaines, semaine, onChange }) => (
 /**
  * Espace du profil « formateur ».
  *
- * Cinq pages :
- *  - Accueil : résumé de la charge, disponibilités et prochaine séance.
- *  - Mes disponibilités : grille hebdomadaire disponible / préféré / indisponible.
+ * Quatre pages :
+ *  - Accueil : résumé de la charge et prochaine séance.
  *  - Mon emploi du temps : planning personnel, impression et export iCalendar.
  *  - Mes affectations : modules et groupes attribués au formateur.
  *  - Mon Profil : fiche personnelle et demandes de modification validées par l'administration.
@@ -150,13 +140,6 @@ export default function EspaceFormateur({ email = '', onLogout }) {
   const [semaines, setSemaines] = useState([])
   const [profId, setProfId] = useState('')
   const [selectedSemaine, setSelectedSemaine] = useState(null)
-
-  const [dispos, setDispos] = useState({})
-  const [disposDirty, setDisposDirty] = useState(false)
-  const [loadingDispos, setLoadingDispos] = useState(false)
-  const [savingDispos, setSavingDispos] = useState(false)
-  const [disposMessage, setDisposMessage] = useState('')
-  const [disposError, setDisposError] = useState('')
 
   const [seances, setSeances] = useState([])
   const [loadingSeances, setLoadingSeances] = useState(false)
@@ -251,36 +234,6 @@ export default function EspaceFormateur({ email = '', onLogout }) {
       // Stockage indisponible : le choix reste valable pour la session.
     }
   }
-
-  // ── Disponibilités du formateur sélectionné ──────────────────────────────
-  useEffect(() => {
-    if (!profId) return
-    let actif = true
-    setLoadingDispos(true)
-    setDisposError('')
-    setDisposMessage('')
-
-    apiFetch(`${API}/disponibilites?professeur=${profId}`)
-      .then((liste) => {
-        if (!actif) return
-        const map = {}
-        liste.forEach((d) => {
-          map[d.creneau_id] = d.etat
-        })
-        setDispos(map)
-        setDisposDirty(false)
-      })
-      .catch((err) => {
-        if (actif) setDisposError(err.message || 'Impossible de charger les disponibilités.')
-      })
-      .finally(() => {
-        if (actif) setLoadingDispos(false)
-      })
-
-    return () => {
-      actif = false
-    }
-  }, [profId])
 
   // ── Emploi du temps de la semaine sélectionnée ───────────────────────────
   useEffect(() => {
@@ -449,19 +402,6 @@ export default function EspaceFormateur({ email = '', onLogout }) {
     [affectations],
   )
 
-  const nbDispo = useMemo(
-    () => creneaux.filter((c) => (dispos[c.id] || 'disponible') !== 'bloque').length,
-    [creneaux, dispos],
-  )
-  const nbPref = useMemo(
-    () => creneaux.filter((c) => dispos[c.id] === 'prefere').length,
-    [creneaux, dispos],
-  )
-  const nbBloques = creneaux.length - nbDispo
-  const capaciteDispoH = nbDispo * 2.5
-  const alerteDispo =
-    creneaux.length > 0 && chargeTheorique > 0 && capaciteDispoH < chargeTheorique
-
   const prochaineSeance = useMemo(() => {
     if (!mesSeances.length) return { seance: null, label: 'Aucune séance planifiée' }
     const triees = [...mesSeances].sort(
@@ -516,67 +456,6 @@ export default function EspaceFormateur({ email = '', onLogout }) {
     () => new Set(affectations.map((a) => a.module_id)).size,
     [affectations],
   )
-
-  const etatCreneau = (creneauId) => {
-    const etat = dispos[creneauId]
-    return ETATS.includes(etat) ? etat : 'disponible'
-  }
-
-  const basculerCreneau = (creneauId) => {
-    setDispos((prev) => ({
-      ...prev,
-      [creneauId]: CYCLE_ETATS[ETATS.includes(prev[creneauId]) ? prev[creneauId] : 'disponible'],
-    }))
-    setDisposDirty(true)
-    setDisposMessage('')
-  }
-
-  const toutDisponible = () => {
-    setDispos({})
-    setDisposDirty(true)
-    setDisposMessage('')
-  }
-
-  const toutIndisponible = () => {
-    const map = {}
-    creneaux.forEach((c) => {
-      map[c.id] = 'bloque'
-    })
-    setDispos(map)
-    setDisposDirty(true)
-    setDisposMessage('')
-  }
-
-  const enregistrerDispos = async () => {
-    if (!profId) return
-    setSavingDispos(true)
-    setDisposError('')
-    setDisposMessage('')
-    try {
-      const disponibilites = creneaux.map((c) => ({
-        creneau_id: c.id,
-        etat: etatCreneau(c.id),
-      }))
-      const enregistrees = await apiFetch(`${API}/disponibilites`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          professeur_id: Number(profId),
-          disponibilites,
-        }),
-      })
-      const map = {}
-      ;(enregistrees || []).forEach((d) => {
-        map[d.creneau_id] = d.etat
-      })
-      setDispos(map)
-      setDisposDirty(false)
-      setDisposMessage('Vos disponibilités ont été enregistrées.')
-    } catch (err) {
-      setDisposError(err.message || "Impossible d'enregistrer les disponibilités.")
-    } finally {
-      setSavingDispos(false)
-    }
-  }
 
   const nomSalle = (id) => {
     if (!id) return 'Aucune'
@@ -849,16 +728,6 @@ export default function EspaceFormateur({ email = '', onLogout }) {
               </article>
 
               <article className="ef-kpi">
-                <span className="ef-kpi-label">Disponibilités</span>
-                <span className="ef-kpi-value">
-                  {nbDispo} / {creneaux.length}
-                </span>
-                <span className="ef-kpi-sub">
-                  {nbBloques} indispo · {nbPref} préféré{nbPref > 1 ? 's' : ''}
-                </span>
-              </article>
-
-              <article className="ef-kpi">
                 <span className="ef-kpi-label">Charge théorique</span>
                 <span className="ef-kpi-value">{chargeTheorique} h</span>
                 <span className="ef-kpi-sub">
@@ -872,14 +741,6 @@ export default function EspaceFormateur({ email = '', onLogout }) {
                 Votre emploi du temps dépasse votre volume maximal de{' '}
                 <strong>{hoursMax} h</strong> ({statsSemaine.heures} h planifiées).
                 Contactez l'administration si nécessaire.
-              </div>
-            )}
-
-            {alerteDispo && (
-              <div className="ef-alert ef-alert--info">
-                Vos disponibilités couvrent environ <strong>{capaciteDispoH} h</strong>{' '}
-                ({nbDispo} créneaux) pour une charge théorique de{' '}
-                <strong>{chargeTheorique} h</strong>. Pensez à libérer des créneaux.
               </div>
             )}
 
@@ -933,13 +794,6 @@ export default function EspaceFormateur({ email = '', onLogout }) {
                   >
                     Voir mon emploi du temps →
                   </button>
-                  <button
-                    type="button"
-                    className="ef-link-btn"
-                    onClick={() => setActivePage('disponibilites')}
-                  >
-                    Ajuster mes disponibilités →
-                  </button>
                 </div>
               </div>
 
@@ -977,121 +831,6 @@ export default function EspaceFormateur({ email = '', onLogout }) {
                     Toutes mes affectations →
                   </button>
                 </div>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {activePage === 'disponibilites' && (
-          <section className="ef-card">
-            <div className="ef-card-head">
-              <div>
-                <h2>Mes disponibilités</h2>
-                <p>
-                  Indiquez les créneaux où vous êtes disponible pour enseigner.
-                  Les créneaux <strong>Indisponible</strong> sont évités par le
-                  moteur, et les créneaux <strong>Préféré</strong> sont favorisés
-                  lors de la génération.
-                </p>
-              </div>
-              {profSelectionne && (
-                <span className="ef-prof-badge">{profSelectionne.nom_complet}</span>
-              )}
-            </div>
-
-            <div className="ef-legend">
-              <span><i className="ef-dot ef-dot--ok" /> Disponible</span>
-              <span><i className="ef-dot ef-dot--pref" /> Préféré</span>
-              <span><i className="ef-dot ef-dot--off" /> Indisponible</span>
-              <span className="ef-legend-hint">
-                Cliquez sur un créneau : Disponible → Indisponible → Préféré.
-              </span>
-            </div>
-
-            <div className="ef-availability-stats">
-              <span><strong>{nbDispo}</strong> disponibles</span>
-              <span><strong>{nbPref}</strong> préféré{nbPref > 1 ? 's' : ''}</span>
-              <span><strong>{nbBloques}</strong> indisponible{nbBloques > 1 ? 's' : ''}</span>
-              <span><strong>{nbDispo * 2.5} h</strong> de capacité</span>
-            </div>
-
-            {disposError && <div className="ef-alert ef-alert--error">{disposError}</div>}
-            {disposMessage && <div className="ef-alert ef-alert--success">{disposMessage}</div>}
-
-            {loadingDispos ? (
-              <div className="ef-empty">Chargement de vos disponibilités…</div>
-            ) : (
-              <div className="ef-grid-wrap">
-                <table className="ef-grid">
-                  <thead>
-                    <tr>
-                      <th className="ef-grid-corner">Séance</th>
-                      {JOURS.map((jour) => (
-                        <th key={jour.id}>{jour.nom}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {NUMEROS_SEANCE.map((numero) => (
-                      <tr key={numero}>
-                        <th className="ef-grid-time">
-                          <span>Séance {numero}</span>
-                          <small>
-                            {horaire(creneauxParCellule[`1-${numero}`])}
-                          </small>
-                        </th>
-                        {JOURS.map((jour) => {
-                          const creneau = creneauxParCellule[`${jour.id}-${numero}`]
-                          if (!creneau) {
-                            return (
-                              <td key={jour.id} className="ef-grid-cell">
-                                <span className="ef-grid-na">—</span>
-                              </td>
-                            )
-                          }
-                          const etat = etatCreneau(creneau.id)
-                          return (
-                            <td key={jour.id} className="ef-grid-cell">
-                              <button
-                                type="button"
-                                className={`ef-slot ef-slot--${etat}`}
-                                onClick={() => basculerCreneau(creneau.id)}
-                                title={`${jour.nom} ${horaire(creneau)} — ${LIBELLES_ETATS[etat]}`}
-                              >
-                                <span className="ef-slot-label">
-                                  {LIBELLES_ETATS[etat]}
-                                </span>
-                                <span className="ef-slot-time">{horaire(creneau)}</span>
-                              </button>
-                            </td>
-                          )
-                        })}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            <div className="ef-card-actions">
-              <div className="ef-quick-actions">
-                <button type="button" className="ef-btn ef-btn--ghost" onClick={toutDisponible}>
-                  Tout disponible
-                </button>
-                <button type="button" className="ef-btn ef-btn--ghost" onClick={toutIndisponible}>
-                  Tout indisponible
-                </button>
-              </div>
-              <div className="ef-save-zone">
-                {disposDirty && <span className="ef-dirty">Modifications non enregistrées</span>}
-                <button
-                  type="button"
-                  className="ef-btn ef-btn--primary"
-                  onClick={enregistrerDispos}
-                  disabled={savingDispos || !profId || loadingDispos}
-                >
-                  {savingDispos ? 'Enregistrement…' : 'Enregistrer mes disponibilités'}
-                </button>
               </div>
             </div>
           </section>

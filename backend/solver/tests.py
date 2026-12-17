@@ -171,11 +171,15 @@ class DonneesEtPassagesTestCase(TestCase):
 
     def test_criteres_poids_du_document(self):
         from solver.criteres import (
-            HeuresCreuses, JourneeDixHeures, PreferenceSalle, criteres_par_defaut,
+            ChargeProfesseur, HeuresCreuses, JourneeDixHeures, PreferenceSalle,
+            criteres_par_defaut,
         )
         self.assertEqual(HeuresCreuses().poids_groupe, 30)
         self.assertEqual(HeuresCreuses().poids_prof, 10)
-        self.assertEqual(JourneeDixHeures().poids, 40)
+        # Contraintes affaiblies : 10 h/jour et charge formateur restent souples.
+        self.assertEqual(JourneeDixHeures().poids, 10)
+        self.assertEqual(ChargeProfesseur().type, 'souple')
+        self.assertEqual(ChargeProfesseur().poids, 5)
         self.assertEqual(PreferenceSalle().poids, 3)
         noms = [c.nom for c in criteres_par_defaut()]
         self.assertIn('UniciteOccupation', noms)

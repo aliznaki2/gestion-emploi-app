@@ -154,7 +154,7 @@ class DisponibiliteSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Disponibilite
-        fields = ['id', 'professeur', 'creneau', 'creneau_details', 'etat']
+        fields = ['id', 'professeur', 'creneau', 'creneau_details', 'etat', 'contrat_reference']
 
 
 # ─── Unités Pédagogiques & Volumes ───────────────────────────────────────────
@@ -252,7 +252,7 @@ class SeanceSerializer(serializers.ModelSerializer):
             'id', 'unite', 'module_code', 'module_intitule', 'module_type',
             'semaine', 'creneau', 'creneau_details', 'salle', 'salle_nom',
             'professeur', 'professeur_nom', 'mode', 'nature', 'bloc_no',
-            'statut', 'verrouillee', 'tache', 'date_creation', 'date_modification',
+            'statut', 'verrouillee', 'origine', 'tache', 'date_creation', 'date_modification',
             'groupes', 'professeurs'
         ]
 

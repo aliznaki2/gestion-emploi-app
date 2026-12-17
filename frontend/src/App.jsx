@@ -103,7 +103,7 @@ function App() {
       return <SuperAdminDashboard onLogout={handleLogout} />
     }
     // Le profil formateur n'a accès à aucune fonction d'administration :
-    // son interface dédiée regroupe ses disponibilités et son emploi du temps.
+    // son interface dédiée regroupe son emploi du temps et ses affectations.
     if (userRole === 'formateur') {
       return <EspaceFormateur email={userEmail} onLogout={handleLogout} />
     }
